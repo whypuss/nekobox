@@ -25,8 +25,27 @@ const (
 	MaxPayloadSize   = 256 * 1024
 	SessionIDSize    = 16
 	AuthBucketSec    = 30
-	MaxReorderWindow = 2048
 )
+
+// Per-stream out-of-order reassembly budgets. These are byte-bounded (not just
+// chunk-count bounded) so a single stream can never pin tens of megabytes on a
+// memory-constrained phone or NAT router. Tuned at startup by SetReorderBudget.
+var (
+	MaxReorderWindow = 256
+	MaxReorderBytes  = 1 << 20
+	MaxReorderChunks = 256
+)
+
+// SetReorderBudget tunes the out-of-order reassembly limits from host memory.
+func SetReorderBudget(maxBytes, maxChunks int) {
+	if maxBytes > 0 {
+		MaxReorderBytes = maxBytes
+	}
+	if maxChunks > 0 {
+		MaxReorderChunks = maxChunks
+		MaxReorderWindow = maxChunks
+	}
+}
 
 const (
 	TypeHello    byte = 0x01
@@ -418,7 +437,10 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 	if _, exists := rb.pending[seq]; exists {
 		return nil
 	}
-	if seq-rb.nextSeq >= MaxReorderWindow {
+	if seq-rb.nextSeq >= uint32(MaxReorderChunks) || len(rb.pending) >= MaxReorderChunks {
+		return ErrReorderOverflow
+	}
+	if len(rb.pending) > 0 && rb.pendingBytesLocked()+len(data) > MaxReorderBytes {
 		return ErrReorderOverflow
 	}
 	if seq == rb.nextSeq {
@@ -430,10 +452,18 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 		rb.cond.Broadcast()
 		return nil
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	rb.pending[seq] = cp
+	// Take ownership of data (it is a freshly allocated frame payload): this
+	// removes a full copy on the out-of-order path.
+	rb.pending[seq] = data
 	return nil
+}
+
+func (rb *ReorderBuffer) pendingBytesLocked() int {
+	total := 0
+	for _, chunk := range rb.pending {
+		total += len(chunk)
+	}
+	return total
 }
 
 func (rb *ReorderBuffer) PushFin(finSeq uint32) {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -146,7 +147,9 @@ func (l *lane) writeFrame(f *Frame) error {
 		err = WriteFrame(l.rwc, f)
 	}
 	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		_ = wd.SetWriteDeadline(time.Time{})
+		// Only refresh the deadline; clearing it would cost a second syscall per
+		// 16KiB frame and measurably cap throughput on low-end devices.
+		_ = wd.SetWriteDeadline(time.Now().Add(6 * time.Second))
 	}
 	l.writeMu.Unlock()
 	if err != nil {
@@ -307,6 +310,10 @@ func newHybridClient(d N.Dialer, opts Options) (*hybridClient, error) {
 		}
 	}
 	// WhyTLS Zero-SNI by default: leave SNI empty unless user explicitly configured one!
+	// Size the reassembly budget once from host RAM. On a small Android device
+	// this drops the per-stream window from ~32MiB to ~256KiB, eliminating the
+	// GC/OOM spikes that a speed test could trigger.
+	SetReorderBudget(whynetReorderBudgetBytes(), whynetReorderChunks())
 	sni := strings.TrimSpace(opts.SNI)
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &hybridClient{
@@ -631,8 +638,16 @@ func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
 		return
 	}
 	const initMSS = congestion.ByteCount(1280)
-	if mbps > 0 {
-		bps := uint64(mbps) * 125_000
+	// Brutal ignores packet loss entirely and blasts at the configured rate. On a
+	// small NAT VPS that means conntrack/softirq saturation and a frozen box, so
+	// it is opt-in only (WHYNET_CC=brutal). Default is BBRv2, which still fills
+	// fast links but backs off on real congestion.
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_CC")), "brutal") && mbps > 0 {
+		rate := mbps
+		if rate > 300 {
+			rate = 300
+		}
+		bps := uint64(rate) * 125_000
 		if bps < 65536 {
 			bps = 65536
 		}
@@ -652,8 +667,8 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 	stealthPktConn := NewStealthPacketConn(basePktConn, c.token)
 	// Expand Android kernel UDP SO_RCVBUF/SO_SNDBUF via common.Cast unwrap so high-BDP
 	// download bursts do not overflow Android's tiny default 208KB UDP socket buffer!
-	_ = stealthPktConn.SetReadBuffer(7 * 1024 * 1024)
-	_ = stealthPktConn.SetWriteBuffer(7 * 1024 * 1024)
+	_ = stealthPktConn.SetReadBuffer(whynetSockBufBytes())
+	_ = stealthPktConn.SetWriteBuffer(whynetSockBufBytes())
 
 	// WhyUDP: ZERO custom ALPN strings ("h3" only).
 	quicSNI := c.sni
@@ -667,11 +682,11 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 		KeepAlivePeriod:                0,
 		InitialPacketSize:              1280,
 		DisablePathMTUDiscovery:        true,
-		MaxIncomingStreams:             4096,
-		InitialStreamReceiveWindow:     8 * 1024 * 1024,
-		MaxStreamReceiveWindow:         32 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 16 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     64 * 1024 * 1024,
+		MaxIncomingStreams:             1024,
+		InitialStreamReceiveWindow:     uint64(whynetQUICStreamWindow()),
+		MaxStreamReceiveWindow:         uint64(whynetQUICStreamWindow() * 4),
+		InitialConnectionReceiveWindow: uint64(whynetQUICConnWindow()),
+		MaxConnectionReceiveWindow:     uint64(whynetQUICConnWindow() * 4),
 		EnableDatagrams:                true,
 	}
 	qconn, err := quic.Dial(ctx, stealthPktConn, udpConn.RemoteAddr(), tlsConf, qcfg)
@@ -1459,8 +1474,7 @@ func (s *hybridStream) Write(p []byte) (int, error) {
 			}
 		}
 
-		chunk := make([]byte, n)
-		copy(chunk, p[:n])
+		chunk := p[:n]
 		seq := s.nextSeq
 		s.nextSeq++
 		fIdx := s.framesSent
