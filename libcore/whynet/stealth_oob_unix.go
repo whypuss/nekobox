@@ -4,6 +4,7 @@ package whynet
 
 import (
 	"net"
+	"os"
 	"syscall"
 
 	"github.com/sagernet/sing/common"
@@ -26,11 +27,13 @@ type oobStealthPacketConn struct {
 }
 
 func wrapStealthOOB(s *StealthPacketConn, base net.PacketConn) net.PacketConn {
-	if u, ok := common.Cast[oobUDPConn](base); ok {
-		return &oobStealthPacketConn{
-			StealthPacketConn: s,
-			udp:               u,
-			bc:                ipv4.NewPacketConn(u),
+	if os.Getenv("WHYNET_OOB") == "1" {
+		if u, ok := common.Cast[oobUDPConn](base); ok {
+			return &oobStealthPacketConn{
+				StealthPacketConn: s,
+				udp:               u,
+				bc:                ipv4.NewPacketConn(u),
+			}
 		}
 	}
 	return s
