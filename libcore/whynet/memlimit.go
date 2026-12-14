@@ -61,7 +61,7 @@ func whynetLowMemory() bool {
 			return
 		}
 		total := whynetTotalMemoryBytes()
-		whynetLowMem = total > 0 && total < 1<<30
+		whynetLowMem = total > 0 && total < 640<<20
 	})
 	return whynetLowMem
 }

@@ -649,8 +649,13 @@ func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
 		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, false, nil))
 		return
 	}
-	// BBRv2 (cwnd=32 packets cold-start avoids mobile ISP token-bucket burst drops).
-	qconn.SetCongestionControl(bbr2.NewBbrSender(bbr2.DefaultClock{TimeFunc: time.Now}, initMSS, 32))
+	// BBRv2: cwnd=64 packets on normal phones for fast high-BDP upload ramp-up
+	// (cwnd=32 on <=512MB low-memory devices).
+	initCwnd := congestion.ByteCount(64)
+	if whynetLowMemory() {
+		initCwnd = 32
+	}
+	qconn.SetCongestionControl(bbr2.NewBbrSender(bbr2.DefaultClock{TimeFunc: time.Now}, initMSS, initCwnd))
 }
 
 func (c *hybridClient) dialUDP(ctx context.Context) error {

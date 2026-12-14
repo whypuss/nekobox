@@ -11,6 +11,11 @@ on:
       release_tag:
         description: "Optional GitHub Release tag (e.g. v1.7.0)"
         required: false
+      android_only:
+        description: "Only build & release Android APKs (skip macOS/Windows/OpenWrt)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -126,6 +131,7 @@ jobs:
 
   build-macos:
     name: Build macOS DMGs (Universal + arm64 + x64)
+    if: ${{ github.event.inputs.android_only != 'true' && !endsWith(github.ref, '-apk') }}
     runs-on: macos-latest
     env:
       GOTOOLCHAIN: auto
@@ -193,6 +199,7 @@ jobs:
 
   build-windows:
     name: Build Windows EXEs (amd64 + x86 + arm64)
+    if: ${{ github.event.inputs.android_only != 'true' && !endsWith(github.ref, '-apk') }}
     runs-on: windows-latest
     env:
       GOTOOLCHAIN: auto
@@ -268,6 +275,7 @@ jobs:
 
   build-openwrt:
     name: Build OpenWrt Packages (.ipk + .tar.gz for x86_64, arm64, armv7)
+    if: ${{ github.event.inputs.android_only != 'true' && !endsWith(github.ref, '-apk') }}
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: auto
@@ -355,7 +363,7 @@ jobs:
   publish-release:
     name: Publish Unified GitHub Release (macOS + Windows + OpenWrt + Android)
     needs: [build-android, build-macos, build-windows, build-openwrt]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+    if: ${{ always() && needs.build-android.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-openwrt.result == 'success' || needs.build-openwrt.result == 'skipped') && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != '') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -368,18 +376,21 @@ jobs:
           path: release-dist
 
       - name: Download macOS DMGs
+        if: ${{ needs.build-macos.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: nekobox-macos-dmgs
           path: release-dist
 
       - name: Download Windows EXEs
+        if: ${{ needs.build-windows.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: nekobox-windows-exes
           path: release-dist
 
       - name: Download OpenWrt Packages
+        if: ${{ needs.build-openwrt.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: nekobox-openwrt-pkgs
@@ -388,6 +399,7 @@ jobs:
       - name: Combine Checksums & Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
+          ANDROID_ONLY: ${{ (github.event.inputs.android_only == 'true' || endsWith(github.ref, '-apk')) && 'true' || 'false' }}
         run: |
           TAG="${{ github.event.inputs.release_tag }}"
           if [ -z "$TAG" ]; then
@@ -397,36 +409,19 @@ jobs:
 
           cd release-dist
           rm -f SHA256SUMS-android.txt SHA256SUMS-macos.txt SHA256SUMS-windows.txt SHA256SUMS-openwrt.txt
-          sha256sum *.dmg *.exe *.ipk *.tar.gz *.apk > SHA256SUMS.txt
+          shopt -s nullglob
+          ASSETS=(*.dmg *.exe *.ipk *.tar.gz *.apk)
+          sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          TITLE="NekoBox ${TAG} (macOS + Windows + OpenWrt + Android)"
+          if [ "$ANDROID_ONLY" = "true" ]; then
+            TITLE="NekoBox ${TAG} (Android APK)"
+          fi
 
           NOTES_FILE="$(mktemp)"
           cat > "$NOTES_FILE" <<EOF
-          ## NekoBox ${TAG} (macOS + Windows + OpenWrt + Android 統一發佈)
-
-          統一倉庫管理 macOS、Windows、OpenWrt 路由器與 Android 四平台客戶端，全面採用全新「藍貓紙盒」品牌 Logo。
-
-          ### 協議與核心亮點
-          - **OpenWrt 路由器 (\`nekobox_${VER}_*.ipk\` / \`nekobox-openwrt-${VER}-linux-*.tar.gz\`)**：
-            - 支援 **x86_64 軟路由**、**ARM64 (R2S/R4S/R5S/MT798x/樹莓派)**、**ARMv7**
-            - 內建 \`procd\` 開機自啟守護進程 + LuCI「服務 → NekoBox」側邊欄入口 + 網頁管理介面（\`http://<路由器IP>:19850\`）
-            - 預設開啟 \`AllowLAN\` 與 \`TUN\` 模式，支援 **WhyNet / MASQUE / Snell v4–v6 / NaiveProxy H2/H3 / AnyTLS / REALITY / Hy2**
-          - **Windows (\`NekoBox-Windows-${VER}-amd64.exe\` / \`x86.exe\` / \`arm64.exe\`)**：
-            - 單一綠色免安裝 \`.exe\`（無黑框視窗、內嵌藍貓圖示與原生系統匣常駐選單、Edge 獨立視窗、WinINET 即時系統代理與 TUN 模式）
-          - **macOS (\`Nekobox-Mac-${VER}-*.dmg\`)**：
-            - 原生 **WhyNet / Snell v4–v6 / NaiveProxy H2/H3** + 完整三內核與 Liquid Glass 3.0 介面
-          - **Android (\`NekoBox-${VER}-*.apk\`)**：
-            - 原生內建 **WhyNet / MASQUE / Snell v4–v6 / NaiveProxy (免裝插件 APK) / AnyReality**（\`moe.nb4a.whynet\` 直接覆蓋升級）
-
-          ### OpenWrt 一鍵 SSH 安裝 / 升級
-          \`\`\`sh
-          sh -c "\$(curl -fsSL https://raw.githubusercontent.com/whypuss/nekobox/main/openwrt/install-openwrt.sh)"
-          \`\`\`
-
-          ### macOS 一鍵免隔離安裝
-          \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/whypuss/nekobox/main/mac/scripts/install.sh | bash
-          \`\`\`
+          ## ${TITLE}
 
           ### SHA-256 校驗
           \`\`\`
@@ -435,10 +430,9 @@ jobs:
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" *.dmg *.exe *.ipk *.tar.gz *.apk SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --title "NekoBox ${TAG} (macOS + Windows + OpenWrt + Android)" --notes-file "$NOTES_FILE"
+            gh release upload "$TAG" "${ASSETS[@]}" SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
           else
-            gh release create "$TAG" *.dmg *.exe *.ipk *.tar.gz *.apk SHA256SUMS.txt \
-              --title "NekoBox ${TAG} (macOS + Windows + OpenWrt + Android)" \
-              --notes-file "$NOTES_FILE"
+            gh release create "$TAG" "${ASSETS[@]}" SHA256SUMS.txt \
+              --title "$TITLE" --notes-file "$NOTES_FILE"
           fi
