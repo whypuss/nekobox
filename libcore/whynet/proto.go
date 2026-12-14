@@ -57,8 +57,9 @@ const (
 	TypeRst      byte = 0x07
 	TypePing     byte = 0x08
 	TypePong     byte = 0x09
-	TypeUDPData  byte = 0x0A
-	TypePad      byte = 0x0B
+	TypeUDPData       byte = 0x0A
+	TypePad           byte = 0x0B
+	TypeVisionOpenTCP byte = 0x12
 )
 
 const (
