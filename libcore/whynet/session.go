@@ -398,8 +398,8 @@ func (c *hybridClient) hasHealthyLane() bool {
 }
 
 func (c *hybridClient) connect(ctx context.Context) error {
-	wantTLS := true
 	wantUDP := c.mode != ModeTLS
+	wantTLS := c.mode == ModeTLS || c.mode == ModeRace
 
 	type res struct {
 		k   laneKind
@@ -407,14 +407,21 @@ func (c *hybridClient) connect(ctx context.Context) error {
 	}
 	ch := make(chan res, 2)
 	expected := 0
-	if wantTLS {
-		expected++
+	var tlsStarted atomic.Bool
+	startTLS := func() {
+		if !tlsStarted.CompareAndSwap(false, true) {
+			return
+		}
 		go func() {
-			// Derive from c.ctx (not ephemeral caller ctx) so early return never kills the standby dial!
 			dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
 			defer cancel()
 			ch <- res{laneTLS, c.dialTLS(dctx)}
 		}()
+	}
+
+	if wantTLS {
+		expected++
+		startTLS()
 	}
 	if wantUDP {
 		expected++
@@ -428,17 +435,17 @@ func (c *hybridClient) connect(ctx context.Context) error {
 	var tlsErr, udpErr error
 	received := 0
 
-	// Happy Eyeballs with 150ms WhyUDP preference:
-	// - If WhyUDP finishes first, return IMMEDIATELY (WhyTLS finishes silently in background).
-	// - If WhyTLS finishes first in hybrid/udp mode, wait up to 150ms for WhyUDP so initial
-	//   speed-test flows land directly on WhyUDP instead of single-lane WhyTLS.
-	var udpGrace <-chan time.Time
-	var udpGraceTimer *time.Timer
-	defer func() {
-		if udpGraceTimer != nil {
-			udpGraceTimer.Stop()
-		}
-	}()
+	// Happy-Eyeballs Lazy Standby (ModeHybrid / ModeUDP):
+	// - Dial WhyUDP first with ZERO background TCP overhead when UDP is healthy.
+	// - If WhyUDP does not finish within 250ms (e.g. UDP blocked/firewalled) or fails,
+	//   immediately launch WhyTLS so failover completes seamlessly!
+	var fallbackTimer *time.Timer
+	var fallbackCh <-chan time.Time
+	if wantUDP && !wantTLS {
+		fallbackTimer = time.NewTimer(250 * time.Millisecond)
+		fallbackCh = fallbackTimer.C
+		defer fallbackTimer.Stop()
+	}
 
 	for received < expected {
 		select {
@@ -448,18 +455,23 @@ func (c *hybridClient) connect(ctx context.Context) error {
 				tlsErr = r.err
 			} else {
 				udpErr = r.err
+				if r.err != nil && !tlsStarted.Load() {
+					// WhyUDP failed immediately -> launch WhyTLS failover right now!
+					expected++
+					startTLS()
+				}
 			}
 			if r.err == nil {
 				if r.k == laneUDP || !wantUDP || received >= expected {
 					goto connected
 				}
-				if udpGraceTimer == nil {
-					udpGraceTimer = time.NewTimer(150 * time.Millisecond)
-					udpGrace = udpGraceTimer.C
-				}
 			}
-		case <-udpGrace:
-			goto connected
+		case <-fallbackCh:
+			fallbackCh = nil
+			if !tlsStarted.Load() {
+				expected++
+				startTLS()
+			}
 		case <-ctx.Done():
 			goto connected
 		}
@@ -486,11 +498,9 @@ connected:
 	}
 
 	go c.probeLoop()
-	if wantTLS {
-		go c.redialLoop(laneTLS, c.redialTLSCh)
-		if tlsErr != nil {
-			c.signalRedial(laneTLS)
-		}
+	go c.redialLoop(laneTLS, c.redialTLSCh)
+	if wantTLS && tlsErr != nil {
+		c.signalRedial(laneTLS)
 	}
 	if wantUDP {
 		go c.redialLoop(laneUDP, c.redialUDPCh)
@@ -662,8 +672,13 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 	stealthPktConn := NewStealthPacketConn(basePktConn, c.token)
 	// Expand Android kernel UDP SO_RCVBUF/SO_SNDBUF via common.Cast unwrap so high-BDP
 	// download bursts do not overflow Android's tiny default 208KB UDP socket buffer!
-	_ = stealthPktConn.SetReadBuffer(whynetSockBufBytes())
-	_ = stealthPktConn.SetWriteBuffer(whynetSockBufBytes())
+	if sb, ok := stealthPktConn.(interface {
+		SetReadBuffer(int) error
+		SetWriteBuffer(int) error
+	}); ok {
+		_ = sb.SetReadBuffer(whynetSockBufBytes())
+		_ = sb.SetWriteBuffer(whynetSockBufBytes())
+	}
 
 	// WhyUDP: ZERO custom ALPN strings ("h3" only).
 	quicSNI := c.sni
@@ -673,8 +688,8 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 	tlsConf := BuildClientTLSConfig(quicSNI, c.insecure || c.sni == "", c.pinSHA256, []string{"h3"})
 	qcfg := &quic.Config{
 		HandshakeIdleTimeout:           8 * time.Second,
-		MaxIdleTimeout:                 60 * time.Second,
-		KeepAlivePeriod:                0,
+		MaxIdleTimeout:                 45 * time.Second,
+		KeepAlivePeriod:                15 * time.Second,
 		InitialPacketSize:              1280,
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,
@@ -784,6 +799,12 @@ func (c *hybridClient) probeLoop() {
 		all := append(tlsCopy, ul)
 		for _, l := range all {
 			if !l.isHealthy() {
+				continue
+			}
+			// WhyUDP native QUIC lanes rely on quic-go's transport-level KeepAlivePeriod (15s)
+			// & MaxIdleTimeout (45s), which track BOTH upload & download ACKs natively and
+			// NEVER falsely kill an active 10s upload speedtest!
+			if l.kind == laneUDP && l.quicConn != nil {
 				continue
 			}
 			idle := l.idleDuration()
@@ -1214,52 +1235,97 @@ func (c *hybridClient) openNativeQUICStream(ctx context.Context, ul *lane, targe
 	if ul == nil || ul.quicConn == nil || !ul.isHealthy() {
 		return nil, errSessionBroken
 	}
-	qst, err := ul.quicConn.OpenStreamSync(ctx)
+	qst, err := ul.quicConn.OpenStream()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
-	}
-	padLen := 32 + RandIntn(65)
-	_ = qst.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := WriteNativeOpenTCP(qst, targetAddr, padLen); err != nil {
-		qst.CancelRead(0)
-		qst.CancelWrite(0)
-		return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
-	}
-	if err := ReadNativeOpenAck(qst); err != nil {
-		qst.CancelRead(0)
-		qst.CancelWrite(0)
-		var remErr *remoteOpenError
-		if errors.As(err, &remErr) {
-			return nil, err
+		qst, err = ul.quicConn.OpenStreamSync(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
 		}
-		return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
 	}
-	_ = qst.SetDeadline(time.Time{})
-
 	c.activeNative.Add(1)
 	return &nativeQUICConn{
-		stream: qst,
-		lane:   ul,
-		client: c,
+		stream:     qst,
+		targetAddr: targetAddr,
+		lane:       ul,
+		client:     c,
 	}, nil
 }
 
+// nativeQUICConn implements N.EarlyConn (0-RTT optimistic stream open, matching Hysteria2):
+//   - DialContext returns in 0ms without waiting for a cross-border OpenAck RTT.
+//   - First Write(p) coalesces [NativeOpenTCP(targetAddr) + p] into ONE single QUIC write.
+//   - First Read(p) lazily parses NativeOpenAck (and auto-flushes NativeOpenTCP first if
+//     the caller is a server-speaks-first protocol that calls Read before Write).
 type nativeQUICConn struct {
-	stream quic.Stream
-	lane   *lane
-	client *hybridClient
-	closed atomic.Bool
+	stream     quic.Stream
+	targetAddr string
+	lane       *lane
+	client     *hybridClient
+
+	writeMu sync.Mutex
+	reqSent atomic.Bool
+	readMu  sync.Mutex
+	ackRead bool
+	closed  atomic.Bool
+}
+
+func (n *nativeQUICConn) NeedHandshake() bool {
+	return !n.reqSent.Load()
+}
+
+func (n *nativeQUICConn) ensureReqSent() error {
+	if n.reqSent.Load() {
+		return nil
+	}
+	n.writeMu.Lock()
+	defer n.writeMu.Unlock()
+	if n.reqSent.Load() {
+		return nil
+	}
+	padLen := 32 + RandIntn(65)
+	if err := WriteNativeOpenTCP(n.stream, n.targetAddr, padLen); err != nil {
+		return err
+	}
+	n.reqSent.Store(true)
+	return nil
 }
 
 func (n *nativeQUICConn) Read(p []byte) (int, error) {
-	nr, err := n.stream.Read(p)
-	if nr > 0 {
-		n.lane.touchRx()
+	if !n.ackRead {
+		n.readMu.Lock()
+		if !n.ackRead {
+			if err := n.ensureReqSent(); err != nil {
+				n.readMu.Unlock()
+				return 0, err
+			}
+			if err := ReadNativeOpenAck(n.stream); err != nil {
+				n.readMu.Unlock()
+				return 0, err
+			}
+			n.ackRead = true
+		}
+		n.readMu.Unlock()
 	}
-	return nr, err
+	return n.stream.Read(p)
 }
 
 func (n *nativeQUICConn) Write(p []byte) (int, error) {
+	if !n.reqSent.Load() {
+		n.writeMu.Lock()
+		if !n.reqSent.Load() {
+			padLen := 32 + RandIntn(65)
+			err := WriteNativeOpenTCPWithData(n.stream, n.targetAddr, padLen, p)
+			if err == nil {
+				n.reqSent.Store(true)
+			}
+			n.writeMu.Unlock()
+			if err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+		n.writeMu.Unlock()
+	}
 	return n.stream.Write(p)
 }
 

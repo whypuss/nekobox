@@ -180,6 +180,32 @@ func WriteNativeOpenTCP(w io.Writer, targetAddr string, padLen int) error {
 	return err
 }
 
+func WriteNativeOpenTCPWithData(w io.Writer, targetAddr string, padLen int, data []byte) error {
+	enc, err := EncodeAddr(targetAddr)
+	if err != nil {
+		return err
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > 512 {
+		padLen = 512
+	}
+	hdrLen := 6 + len(enc) + padLen
+	buf := make([]byte, hdrLen+len(data))
+	buf[0] = Version2
+	buf[1] = TypeOpenTCP
+	binary.BigEndian.PutUint16(buf[2:4], uint16(len(enc)))
+	copy(buf[4:4+len(enc)], enc)
+	binary.BigEndian.PutUint16(buf[4+len(enc):6+len(enc)], uint16(padLen))
+	if padLen > 0 {
+		_, _ = rand.Read(buf[6+len(enc) : hdrLen])
+	}
+	copy(buf[hdrLen:], data)
+	_, err = w.Write(buf)
+	return err
+}
+
 func ReadNativeOpenAck(r io.Reader) error {
 	var hdr [3]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
