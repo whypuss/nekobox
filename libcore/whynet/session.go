@@ -15,9 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"libcore/whynet/whybbr"
+
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/congestion"
-	bbr2 "github.com/sagernet/sing-quic/congestion_meta2"
 	hycong "github.com/sagernet/sing-quic/hysteria/congestion"
 	singbufio "github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -787,11 +788,11 @@ func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1280)
+	const initMSS = congestion.ByteCount(1320)
 	// Brutal ignores packet loss entirely and blasts at the configured rate. On a
 	// small NAT VPS that means conntrack/softirq saturation and a frozen box, so
-	// it is opt-in only (WHYNET_CC=brutal). Default is BBRv2, which still fills
-	// fast links but backs off on real congestion.
+	// it is opt-in only (WHYNET_CC=brutal). Default is WhyBBRv3, which fills fast
+	// 5G/cross-border links smoothly without 1.04s sawtooth or shallow-queue drops.
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_CC")), "brutal") && mbps > 0 {
 		rate := mbps
 		if rate > 300 {
@@ -804,8 +805,8 @@ func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
 		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, false, nil))
 		return
 	}
-	// BBRv2 (cwnd=32 packets cold-start avoids 5G/4G carrier UDP token-bucket burst drops & jitter spikes).
-	qconn.SetCongestionControl(bbr2.NewBbrSender(bbr2.DefaultClock{TimeFunc: time.Now}, initMSS, 32))
+	// WhyBBRv3 (cwnd=32 cold-start, 16-RTT 1.15x/0.90x flat cruise, 0.5x BDP ProbeRTT).
+	qconn.SetCongestionControl(whybbr.NewBbrSender(whybbr.DefaultClock{TimeFunc: time.Now}, initMSS, 32))
 }
 
 func (c *hybridClient) dialUDP(ctx context.Context) error {
@@ -847,7 +848,7 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 		HandshakeIdleTimeout:           8 * time.Second,
 		MaxIdleTimeout:                 45 * time.Second,
 		KeepAlivePeriod:                15 * time.Second,
-		InitialPacketSize:              1280,
+		InitialPacketSize:              1320,
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,
 		InitialStreamReceiveWindow:     uint64(whynetQUICStreamWindow()),
