@@ -94,7 +94,7 @@ func (o *oobStealthPacketConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (in
 	}
 	var oobStack [128]byte
 	gsoSize, newOOB := rewriteGSOSegment(oob, oobStack[:], StealthUDPHeaderSize)
-	if gsoSize > 0 && len(b) > int(gsoSize) {
+	if gsoSize > 0 {
 		segSize := int(gsoSize)
 		numSegs := (len(b) + segSize - 1) / segSize
 		totalNeed := len(b) + numSegs*StealthUDPHeaderSize
@@ -134,7 +134,7 @@ func (o *oobStealthPacketConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (in
 		dst = make([]byte, need)
 	}
 	totalLen := o.encodePacket(dst, b, true)
-	_, oobn, err := o.udp.WriteMsgUDP(dst[:totalLen], oob, addr)
+	_, oobn, err := o.udp.WriteMsgUDP(dst[:totalLen], newOOB, addr)
 	if bufPtr != nil {
 		udpBufPool.Put(bufPtr)
 	}
