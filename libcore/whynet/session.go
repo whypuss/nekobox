@@ -531,19 +531,18 @@ func (c *hybridClient) signalRedial(k laneKind) {
 	}
 }
 
-func (c *hybridClient) maybeScaleWhyTLSPool() {
-	tlsCount := c.tlsLaneCount()
-	if tlsCount == 0 || tlsCount >= MaxTLSPoolSize || c.closed.Load() {
+// ensureHybridTLSPool spins up parallel WhyTLS 1-to-1 TCP BBR lanes on demand when
+// multi-stream concurrency (e.g. speedtest / large downloads) is detected in ModeHybrid,
+// enabling TRUE UDP+TCP dual-plane bandwidth aggregation!
+func (c *hybridClient) ensureHybridTLSPool(desired int) {
+	if c.closed.Load() || c.mode == ModeUDP {
 		return
 	}
-	c.streamMu.RLock()
-	active := len(c.streams)
-	c.streamMu.RUnlock()
-
-	// Only scale the WhyTLS 1-to-1 pool when WhyTLS is actively carrying framed streams
-	// (tls mode, UDP down, or RTT-inflation melt-breaker). Keep strictly 1 silent standby
-	// WhyTLS lane while WhyUDP is serving all flows in hybrid mode.
-	if active == 0 || active < tlsCount {
+	if desired > MaxTLSPoolSize {
+		desired = MaxTLSPoolSize
+	}
+	tlsCount := c.tlsLaneCount()
+	if tlsCount >= desired {
 		return
 	}
 	if !c.scalingTLS.CompareAndSwap(false, true) {
@@ -551,10 +550,43 @@ func (c *hybridClient) maybeScaleWhyTLSPool() {
 	}
 	go func() {
 		defer c.scalingTLS.Store(false)
-		dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
-		defer cancel()
-		_ = c.dialTLS(dctx)
+		need := desired - c.tlsLaneCount()
+		if need > 3 {
+			need = 3 // Dial up to 3 parallel WhyTLS BBR lanes per burst
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < need; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				dctx, cancel := context.WithTimeout(c.ctx, 6*time.Second)
+				defer cancel()
+				_ = c.dialTLS(dctx)
+			}()
+		}
+		wg.Wait()
 	}()
+}
+
+func (c *hybridClient) maybeScaleWhyTLSPool() {
+	tlsCount := c.tlsLaneCount()
+	if tlsCount >= MaxTLSPoolSize || c.closed.Load() {
+		return
+	}
+	c.streamMu.RLock()
+	active := len(c.streams)
+	c.streamMu.RUnlock()
+
+	if tlsCount == 0 {
+		if active > 0 {
+			c.ensureHybridTLSPool(2)
+		}
+		return
+	}
+	if active == 0 || active < tlsCount {
+		return
+	}
+	c.ensureHybridTLSPool(tlsCount + 1)
 }
 
 func (c *hybridClient) redialLoop(k laneKind, ch <-chan struct{}) {
@@ -1109,6 +1141,11 @@ func (c *hybridClient) readLoop(l *lane) {
 					ackErr = &remoteOpenError{msg: msg}
 				}
 				st.deliverAck(ackErr)
+				if ackErr != nil {
+					// 0-RTT EarlyConn: propagate async remote dial errors directly to Read/Write!
+					st.closeLocal(ackErr)
+					c.removeStream(f.StreamID)
+				}
 			}
 		case TypeData:
 			c.streamMu.RLock()
@@ -1187,6 +1224,12 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 		}
 
 		if c.mode == ModeUDP || (c.mode == ModeHybrid && udpOK && !tlsOK) {
+			// True Hybrid Aggregation trigger: as soon as >=2 concurrent streams are active
+			// (e.g. speedtest / multi-chunk download), spin up parallel WhyTLS TCP BBR lanes
+			// in background so subsequent streams aggregate BOTH UDP + TCP bandwidth!
+			if c.mode == ModeHybrid && c.activeNative.Load() >= 1 {
+				c.ensureHybridTLSPool(4)
+			}
 			conn, err := c.openNativeQUICStream(ctx, ul, targetAddr)
 			if err == nil {
 				return conn, nil
@@ -1200,11 +1243,19 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 		}
 
 		if c.mode == ModeHybrid && udpOK && tlsOK {
-			// Single-Primary Hybrid + Instant Failover (low dual-plane correlation):
-			// Route 100% of normal flows over WhyUDP while WhyTLS stays on 1 silent warm standby.
-			// Only melt over to WhyTLS after sustained severe WhyUDP RTT inflation (2+ probes >3x minRTT
-			// and >2.5x WhyTLS RTT) so normal full-speed download bufferbloat NEVER false-triggers!
+			// True Dual-Plane Hybrid Aggregation (WhyUDP QUIC BBRv2 + WhyTLS 1-to-1 TCP BBR):
+			// - Single lightweight flow (activeNative == 0): 100% WhyUDP for lowest latency.
+			// - Multi-stream concurrency (>=1 active): stripe 50/50 across WhyUDP native QUIC
+			//   streams AND parallel 1-to-1 WhyTLS TCP BBR lanes to saturate full line speed
+			//   even when ISP shapes single UDP flows or single-core QUIC hits CPU ceiling!
 			useNativeUDP := !ul.isMelted(tl)
+			if useNativeUDP && c.activeNative.Load() >= 1 {
+				// Scale WhyTLS pool up to 6 lanes under heavy concurrency (e.g. 8-16 stream speedtest).
+				c.ensureHybridTLSPool(6)
+				if c.stripeCounter.Add(1)%2 == 0 {
+					useNativeUDP = false
+				}
+			}
 
 			if useNativeUDP {
 				conn, err := c.openNativeQUICStream(ctx, ul, targetAddr)
@@ -1366,6 +1417,16 @@ func (c *hybridClient) openFramedTCP(ctx context.Context, targetAddr string) (ne
 	c.streams[id] = st
 	c.streamMu.Unlock()
 
+	// Pin this framed stream directly to the least-loaded healthy WhyTLS TCP BBR lane
+	// BEFORE sending TypeOpenTCP so hybrid dual-plane aggregation keeps TCP streams on
+	// dedicated 1-to-1 TCP BBR pipes instead of bouncing back onto UDP!
+	c.laneMu.RLock()
+	tl := c.pickBestTLSLaneLocked()
+	c.laneMu.RUnlock()
+	if tl.isHealthy() {
+		st.bindLane(tl)
+	}
+
 	if c.padProfile.ChaffProb > 0 && RandIntn(100) < c.padProfile.ChaffProb {
 		chaff := make([]byte, 32+RandIntn(160))
 		_ = c.sendFrame(&Frame{
@@ -1387,28 +1448,10 @@ func (c *hybridClient) openFramedTCP(ctx context.Context, targetAddr string) (ne
 		return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
 	}
 
-	openTimer := time.NewTimer(10 * time.Second)
-	defer openTimer.Stop()
-
-	select {
-	case err := <-st.ackCh:
-		if err != nil {
-			c.removeStream(id)
-			return nil, err
-		}
-		return st, nil
-	case <-openTimer.C:
-		c.removeStream(id)
-		_ = c.close()
-		return nil, fmt.Errorf("%w: open ack timeout", errSessionBroken)
-	case <-ctx.Done():
-		c.removeStream(id)
-		_ = c.sendFrame(&Frame{Version: Version2, Type: TypeRst, StreamID: id}, false)
-		return nil, ctx.Err()
-	case <-c.ctx.Done():
-		c.removeStream(id)
-		return nil, errSessionBroken
-	}
+	// 0-RTT Optimistic WhyTLS Stream Open (matching AnyTLS & WhyUDP EarlyConn):
+	// Return immediately so ClientHello / HTTP GET pipelines in the same TCP window!
+	// If the server fails to dial targetAddr, TypeOpenAck(err) closes st.rb asynchronously.
+	return st, nil
 }
 
 func (c *hybridClient) listenUDP() net.PacketConn {
