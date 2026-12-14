@@ -146,11 +146,6 @@ func (l *lane) writeFrame(f *Frame) error {
 	} else {
 		err = WriteFrame(l.rwc, f)
 	}
-	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		// Only refresh the deadline; clearing it would cost a second syscall per
-		// 16KiB frame and measurably cap throughput on low-end devices.
-		_ = wd.SetWriteDeadline(time.Now().Add(6 * time.Second))
-	}
 	l.writeMu.Unlock()
 	if err != nil {
 		l.healthy.Store(false)
@@ -637,7 +632,7 @@ func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1280)
+	const initMSS = congestion.ByteCount(1320)
 	// Brutal ignores packet loss entirely and blasts at the configured rate. On a
 	// small NAT VPS that means conntrack/softirq saturation and a frozen box, so
 	// it is opt-in only (WHYNET_CC=brutal). Default is BBRv2, which still fills
@@ -680,7 +675,7 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 		HandshakeIdleTimeout:           8 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                0,
-		InitialPacketSize:              1280,
+		InitialPacketSize:              1320,
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,
 		InitialStreamReceiveWindow:     uint64(whynetQUICStreamWindow()),

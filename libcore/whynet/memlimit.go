@@ -67,25 +67,25 @@ func whynetLowMemory() bool {
 }
 
 func whynetSockBufBytes() int {
-	def := 4 << 20
+	def := 7 << 20
 	if whynetLowMemory() {
-		def = 1 << 20
+		def = 2 << 20
 	}
 	return whynetEnvInt("WHYNET_SOCKBUF_KB", def>>10) << 10
 }
 
 func whynetQUICStreamWindow() int {
-	def := 4 << 20
+	def := 8 << 20
 	if whynetLowMemory() {
-		def = 1 << 20
+		def = 2 << 20
 	}
 	return whynetEnvInt("WHYNET_QUIC_STREAM_MB", def>>20) << 20
 }
 
 func whynetQUICConnWindow() int {
-	def := 8 << 20
+	def := 16 << 20
 	if whynetLowMemory() {
-		def = 2 << 20
+		def = 4 << 20
 	}
 	return whynetEnvInt("WHYNET_QUIC_CONN_MB", def>>20) << 20
 }

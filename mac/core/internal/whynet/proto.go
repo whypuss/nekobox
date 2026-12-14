@@ -385,22 +385,27 @@ func BuildClientTLSConfig(sni string, insecure bool, pinSHA256 string, nextProto
 var ErrReorderOverflow = errors.New("whynet reorder window exceeded")
 
 type ReorderBuffer struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	nextSeq uint32
-	pending map[uint32][]byte
-	ready   [][]byte
-	cur     []byte
-	finSet  bool
-	finSeq  uint32
-	closed  bool
-	err     error
+	mu           sync.Mutex
+	cond         *sync.Cond
+	nextSeq      uint32
+	pending      map[uint32][]byte
+	pendingBytes int
+	maxBytes     int
+	maxChunks    int
+	ready        [][]byte
+	cur          []byte
+	finSet       bool
+	finSeq       uint32
+	closed       bool
+	err          error
 }
 
 func NewReorderBuffer() *ReorderBuffer {
 	rb := &ReorderBuffer{
-		nextSeq: 1,
-		pending: make(map[uint32][]byte),
+		nextSeq:   1,
+		pending:   make(map[uint32][]byte),
+		maxBytes:  whynetReorderBudgetBytes(),
+		maxChunks: whynetReorderChunks(),
 	}
 	rb.cond = sync.NewCond(&rb.mu)
 	return rb
@@ -418,7 +423,7 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 	if _, exists := rb.pending[seq]; exists {
 		return nil
 	}
-	if seq-rb.nextSeq >= MaxReorderWindow {
+	if seq-rb.nextSeq >= uint32(rb.maxChunks) || len(rb.pending) >= rb.maxChunks || rb.pendingBytes+len(data) > rb.maxBytes {
 		return ErrReorderOverflow
 	}
 	if seq == rb.nextSeq {
@@ -433,6 +438,7 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	rb.pending[seq] = cp
+	rb.pendingBytes += len(cp)
 	return nil
 }
 
@@ -468,6 +474,7 @@ func (rb *ReorderBuffer) drainLocked() {
 			break
 		}
 		delete(rb.pending, rb.nextSeq)
+		rb.pendingBytes -= len(chunk)
 		if len(chunk) > 0 {
 			rb.ready = append(rb.ready, chunk)
 		}

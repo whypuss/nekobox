@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -144,9 +145,6 @@ func (l *lane) writeFrame(f *Frame) error {
 		}
 	} else {
 		err = WriteFrame(l.rwc, f)
-	}
-	if wd, ok := l.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		_ = wd.SetWriteDeadline(time.Time{})
 	}
 	l.writeMu.Unlock()
 	if err != nil {
@@ -630,17 +628,32 @@ func applyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1280)
-	if mbps > 0 {
-		bps := uint64(mbps) * 125_000
+	const initMSS = congestion.ByteCount(1320)
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_CC")), "brutal") && mbps > 0 {
+		rate := mbps
+		if rate > 300 {
+			rate = 300
+		}
+		bps := uint64(rate) * 125_000
 		if bps < 65536 {
 			bps = 65536
 		}
 		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, initMSS, false, nil))
 		return
 	}
-	// BBRv2 Standard profile for high-throughput cross-border links.
-	qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, bbr2.ProfileStandard))
+	profile := bbr2.ProfileStandard
+	if whynetLowMemory() {
+		profile = bbr2.ProfileConservative
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_BBR_PROFILE"))) {
+	case "conservative":
+		profile = bbr2.ProfileConservative
+	case "standard":
+		profile = bbr2.ProfileStandard
+	case "aggressive":
+		profile = bbr2.ProfileAggressive
+	}
+	qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
 }
 
 func (c *hybridClient) dialUDP(ctx context.Context) error {
@@ -650,10 +663,8 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 	}
 	basePktConn := singbufio.NewUnbindPacketConn(udpConn)
 	stealthPktConn := NewStealthPacketConn(basePktConn, c.token)
-	// Expand Android kernel UDP SO_RCVBUF/SO_SNDBUF via common.Cast unwrap so high-BDP
-	// download bursts do not overflow Android's tiny default 208KB UDP socket buffer!
-	_ = stealthPktConn.SetReadBuffer(7 * 1024 * 1024)
-	_ = stealthPktConn.SetWriteBuffer(7 * 1024 * 1024)
+	_ = stealthPktConn.SetReadBuffer(whynetSockBufBytes())
+	_ = stealthPktConn.SetWriteBuffer(whynetSockBufBytes())
 
 	// WhyUDP: ZERO custom ALPN strings ("h3" only).
 	quicSNI := c.sni
@@ -661,17 +672,19 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 		quicSNI = "localhost"
 	}
 	tlsConf := BuildClientTLSConfig(quicSNI, c.insecure || c.sni == "", c.pinSHA256, []string{"h3"})
+	streamWin := whynetQUICStreamWindow()
+	connWin := whynetQUICConnWindow()
 	qcfg := &quic.Config{
 		HandshakeIdleTimeout:           8 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                0,
-		InitialPacketSize:              1280,
+		InitialPacketSize:              1320,
 		DisablePathMTUDiscovery:        true,
-		MaxIncomingStreams:             4096,
-		InitialStreamReceiveWindow:     8 * 1024 * 1024,
-		MaxStreamReceiveWindow:         32 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 16 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     64 * 1024 * 1024,
+		MaxIncomingStreams:             1024,
+		InitialStreamReceiveWindow:     uint64(streamWin),
+		MaxStreamReceiveWindow:         uint64(streamWin * 4),
+		InitialConnectionReceiveWindow: uint64(connWin),
+		MaxConnectionReceiveWindow:     uint64(connWin * 4),
 		EnableDatagrams:                true,
 	}
 	qconn, err := quic.Dial(ctx, stealthPktConn, udpConn.RemoteAddr(), tlsConf, qcfg)
