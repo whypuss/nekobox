@@ -79,6 +79,7 @@ type Mode string
 
 const (
 	ModeHybrid Mode = "hybrid"
+	ModeBond   Mode = "bond"
 	ModeRace   Mode = "race"
 	ModeUDP    Mode = "udp"
 	ModeTLS    Mode = "tls"
@@ -86,6 +87,8 @@ const (
 
 func ParseMode(s string) Mode {
 	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
+	case ModeBond:
+		return ModeBond
 	case ModeRace:
 		return ModeRace
 	case ModeUDP:

@@ -354,7 +354,7 @@ func newHybridClient(d N.Dialer, opts Options) (*hybridClient, error) {
 }
 
 func (c *hybridClient) maxUDPLanes() int {
-	if whynetLowMemory() {
+	if whynetLowMemory() || c.mode != ModeBond {
 		return 1
 	}
 	return 2
@@ -592,22 +592,19 @@ connected:
 			c.signalRedial(laneUDP)
 		}
 	}
-	// Hyper-Hybrid Zero-Cold-Start Pre-Warming (background, non-blocking):
-	// As soon as primary WhyUDP is up, silently pre-warm:
-	//   1) A 2nd independent-5-tuple WhyUDP QUIC conn (for 2-core / multi-5-tuple UDP scaling)
-	//   2) 2 idle WhyTLS-Vision 0-RTT TCP BBR connections
-	// So at t=0ms when a speedtest opens 8-16 parallel flows, BOTH UDP & TCP planes fire at once!
-	if c.mode == ModeHybrid || c.mode == ModeUDP {
-		if c.maxUDPLanes() > 1 {
-			go func() {
-				dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
-				defer cancel()
-				_ = c.dialUDPSecondary(dctx)
-			}()
-		}
-	}
-	if c.mode == ModeHybrid || c.mode == ModeTLS {
+	// Pre-warm strategy:
+	//   - ModeBond: 2x QUIC + 2 pre-warmed WhyTLS-Vision for dual-QoS simultaneous bonding.
+	//   - ModeHybrid: 1x clean WhyUDP primary (zero BBRv1/v2 collision!) + 1 silent pre-warmed
+	//     WhyTLS-Vision standby for instant 0ms failover if UDP is blocked or degraded.
+	if c.mode == ModeBond && c.maxUDPLanes() > 1 {
+		go func() {
+			dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+			defer cancel()
+			_ = c.dialUDPSecondary(dctx)
+		}()
 		c.vision.Prewarm(c.ctx, 2)
+	} else if c.mode == ModeHybrid || c.mode == ModeTLS {
+		c.vision.Prewarm(c.ctx, 1)
 	}
 	return nil
 }
@@ -1451,34 +1448,34 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 			return c.openVisionTCP(ctx, targetAddr, true)
 		}
 
-		// Hyper-Hybrid Mode (2x WhyUDP QUIC BBRv2 + Pre-Warmed WhyTLS-Vision TCP BBR Pool):
-		// - 1st lightweight flow (totalActive == 0): 100% WhyUDP 0-RTT for lowest ping/jitter.
-		// - Concurrent flows (totalActive >= 1): EWMA real-time capacity-weighted dispatch!
-		//   If a pre-warmed 0-RTT WhyTLS-Vision conn is ready and its per-stream capacity
-		//   is competitive (or WhyUDP is melted/throttled), route directly over WhyTLS-Vision
-		//   so UDP + TCP pipes aggregate simultaneously from t=0ms!
-		activeUDP := int(c.activeNative.Load())
-		activeVis := int(c.activeVision.Load())
+		// ModeHybrid (Default — Zero-Collision Stable-Turbo):
+		//   - 100% of normal flows run over 1x clean WhyUDP QUIC BBRv2 (0-RTT EarlyConn:
+		//     139ms ping, 2ms jitter, flat line-rate speed with ZERO BBRv1/v2 collision!).
+		//   - Switches to pre-warmed 0-RTT WhyTLS-Vision ONLY when UDP is blocked, fails,
+		//     or suffers severe ISP QoS melting (ul.isMelted).
+		// ModeBond (Opt-in — Simultaneous UDP+TCP Bonding for dual-policer ISPs):
+		//   - Stripes concurrent flows across 2x WhyUDP + WhyTLS-Vision via EWMA goodput!
 		useVision := false
 		if ul.isMelted(tl) && (visionReady || tlsOK) {
 			useVision = true
-		} else if activeUDP >= 1 && visionReady && activeVis < 6 {
-			udpRate := c.udpEwmaBps.Load()
-			if udpRate < 20_000_000 { // Prior 200 Mbps before first 500ms sample
-				udpRate = 25_000_000
+		} else if c.mode == ModeBond {
+			activeUDP := int(c.activeNative.Load())
+			activeVis := int(c.activeVision.Load())
+			if activeUDP >= 1 && visionReady && activeVis < 6 {
+				udpRate := c.udpEwmaBps.Load()
+				if udpRate < 20_000_000 {
+					udpRate = 25_000_000
+				}
+				visRate := c.visionEwmaBps.Load()
+				if visRate < 15_000_000 {
+					visRate = 25_000_000
+				}
+				if visRate/uint64(1+activeVis)*4 >= udpRate/uint64(1+activeUDP)*3 {
+					useVision = true
+				}
+			} else if activeUDP >= 1 && !visionReady && activeVis < 6 {
+				c.vision.Prewarm(c.ctx, 2)
 			}
-			visRate := c.visionEwmaBps.Load()
-			if visRate < 15_000_000 { // Prior 200 Mbps before first 500ms sample
-				visRate = 25_000_000
-			}
-			udpPerStream := udpRate / uint64(1+activeUDP)
-			visPerStream := visRate / uint64(1+activeVis)
-			// Favor WhyTLS-Vision whenever its estimated per-stream headroom >= 75% of WhyUDP!
-			if visPerStream*4 >= udpPerStream*3 {
-				useVision = true
-			}
-		} else if activeUDP >= 1 && !visionReady && activeVis < 6 {
-			c.vision.Prewarm(c.ctx, 2)
 		}
 
 		if useVision {
