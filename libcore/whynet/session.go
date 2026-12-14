@@ -632,7 +632,7 @@ func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1320)
+	const initMSS = congestion.ByteCount(1280)
 	// Brutal ignores packet loss entirely and blasts at the configured rate. On a
 	// small NAT VPS that means conntrack/softirq saturation and a frozen box, so
 	// it is opt-in only (WHYNET_CC=brutal). Default is BBRv2, which still fills
@@ -649,13 +649,8 @@ func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
 		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, false, nil))
 		return
 	}
-	// BBRv2: cwnd=64 packets on normal phones for fast high-BDP upload ramp-up
-	// (cwnd=32 on <=512MB low-memory devices).
-	initCwnd := congestion.ByteCount(64)
-	if whynetLowMemory() {
-		initCwnd = 32
-	}
-	qconn.SetCongestionControl(bbr2.NewBbrSender(bbr2.DefaultClock{TimeFunc: time.Now}, initMSS, initCwnd))
+	// BBRv2 (cwnd=32 packets cold-start avoids 5G/4G carrier UDP token-bucket burst drops & jitter spikes).
+	qconn.SetCongestionControl(bbr2.NewBbrSender(bbr2.DefaultClock{TimeFunc: time.Now}, initMSS, 32))
 }
 
 func (c *hybridClient) dialUDP(ctx context.Context) error {
@@ -680,7 +675,7 @@ func (c *hybridClient) dialUDP(ctx context.Context) error {
 		HandshakeIdleTimeout:           8 * time.Second,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                0,
-		InitialPacketSize:              1320,
+		InitialPacketSize:              1280,
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,
 		InitialStreamReceiveWindow:     uint64(whynetQUICStreamWindow()),
