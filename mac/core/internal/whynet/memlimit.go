@@ -2,18 +2,25 @@ package whynet
 
 import (
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 )
 
-// Memory-adaptive tuning for macOS, Windows, and OpenWrt routers.
+// Memory-adaptive tuning.
 //
-// Desktop/laptop hosts (>=1GiB RAM) get full high-BDP cross-border windows
-// (7MiB UDP socket buffers, 8MiB/32MiB stream, 16MiB/64MiB conn) while <1GiB
-// OpenWrt routers automatically switch to the low-memory profile (2MiB/2MiB/4MiB)
-// with strictly byte-bounded reorder buffers so speed tests never OOM.
+// WhyNet must run on both a 512MB NAT VPS and a flagship phone. The original
+// defaults (64MiB QUIC connection windows, 2048-chunk reorder windows, 7MiB
+// socket buffers) are desktop-class and can OOM or livelock a small box during
+// a speed test.
+//
+// All limits below are derived once at startup and can be overridden:
+//
+//	WHYNET_LOW_MEM=1|0        force the low-memory profile
+//	WHYNET_SOCKBUF_KB=2048    kernel UDP send/recv buffer per socket
+//	WHYNET_QUIC_STREAM_MB=2   initial QUIC stream receive window
+//	WHYNET_QUIC_CONN_MB=4     initial QUIC connection receive window
+//	WHYNET_REORDER_KB=512     per-stream out-of-order reassembly budget
 var (
 	whynetLowMemOnce sync.Once
 	whynetLowMem     bool
@@ -28,25 +35,22 @@ func whynetEnvInt(name string, def int) int {
 	return def
 }
 
+// whynetTotalMemoryBytes returns total RAM, or 0 when unknown.
 func whynetTotalMemoryBytes() uint64 {
-	switch runtime.GOOS {
-	case "linux":
-		if b, err := os.ReadFile("/proc/meminfo"); err == nil {
-			for _, line := range strings.Split(string(b), "\n") {
-				if !strings.HasPrefix(line, "MemTotal:") {
-					continue
-				}
-				fields := strings.Fields(line)
-				if len(fields) >= 2 {
-					if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
-						return kb * 1024
-					}
+	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if !strings.HasPrefix(line, "MemTotal:") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+					return kb * 1024
 				}
 			}
 		}
-	case "darwin", "windows", "freebsd", "openbsd", "netbsd":
-		return 8 << 30
 	}
+	// Android exposes total RAM through the framework; treat unknown as "normal".
 	return 0
 }
 
@@ -57,7 +61,7 @@ func whynetLowMemory() bool {
 			return
 		}
 		total := whynetTotalMemoryBytes()
-		whynetLowMem = total > 0 && total < 1<<30
+		whynetLowMem = total > 0 && total < 640<<20
 	})
 	return whynetLowMem
 }

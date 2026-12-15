@@ -143,10 +143,17 @@ func TestStealthPacketConnBufferUnwrap(t *testing.T) {
 	unbind := singbufio.NewUnbindPacketConn(base)
 	stealth := NewStealthPacketConn(unbind, "unwrap-test")
 
-	if err := stealth.SetReadBuffer(7 * 1024 * 1024); err != nil {
+	sb, ok := stealth.(interface {
+		SetReadBuffer(int) error
+		SetWriteBuffer(int) error
+	})
+	if !ok {
+		t.Fatalf("stealth conn missing SetReadBuffer/SetWriteBuffer")
+	}
+	if err := sb.SetReadBuffer(7 * 1024 * 1024); err != nil {
 		t.Fatalf("SetReadBuffer: %v", err)
 	}
-	if err := stealth.SetWriteBuffer(7 * 1024 * 1024); err != nil {
+	if err := sb.SetWriteBuffer(7 * 1024 * 1024); err != nil {
 		t.Fatalf("SetWriteBuffer: %v", err)
 	}
 	if base.rxBuf != 7*1024*1024 || base.txBuf != 7*1024*1024 {

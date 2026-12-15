@@ -25,8 +25,27 @@ const (
 	MaxPayloadSize   = 256 * 1024
 	SessionIDSize    = 16
 	AuthBucketSec    = 30
-	MaxReorderWindow = 2048
 )
+
+// Per-stream out-of-order reassembly budgets. These are byte-bounded (not just
+// chunk-count bounded) so a single stream can never pin tens of megabytes on a
+// memory-constrained phone or NAT router. Tuned at startup by SetReorderBudget.
+var (
+	MaxReorderWindow = 256
+	MaxReorderBytes  = 1 << 20
+	MaxReorderChunks = 256
+)
+
+// SetReorderBudget tunes the out-of-order reassembly limits from host memory.
+func SetReorderBudget(maxBytes, maxChunks int) {
+	if maxBytes > 0 {
+		MaxReorderBytes = maxBytes
+	}
+	if maxChunks > 0 {
+		MaxReorderChunks = maxChunks
+		MaxReorderWindow = maxChunks
+	}
+}
 
 const (
 	TypeHello    byte = 0x01
@@ -38,8 +57,9 @@ const (
 	TypeRst      byte = 0x07
 	TypePing     byte = 0x08
 	TypePong     byte = 0x09
-	TypeUDPData  byte = 0x0A
-	TypePad      byte = 0x0B
+	TypeUDPData       byte = 0x0A
+	TypePad           byte = 0x0B
+	TypeVisionOpenTCP byte = 0x12
 )
 
 const (
@@ -59,6 +79,7 @@ type Mode string
 
 const (
 	ModeHybrid Mode = "hybrid"
+	ModeBond   Mode = "bond"
 	ModeRace   Mode = "race"
 	ModeUDP    Mode = "udp"
 	ModeTLS    Mode = "tls"
@@ -66,6 +87,8 @@ const (
 
 func ParseMode(s string) Mode {
 	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
+	case ModeBond:
+		return ModeBond
 	case ModeRace:
 		return ModeRace
 	case ModeUDP:
@@ -157,6 +180,32 @@ func WriteNativeOpenTCP(w io.Writer, targetAddr string, padLen int) error {
 	if padLen > 0 {
 		_, _ = rand.Read(buf[6+len(enc):])
 	}
+	_, err = w.Write(buf)
+	return err
+}
+
+func WriteNativeOpenTCPWithData(w io.Writer, targetAddr string, padLen int, data []byte) error {
+	enc, err := EncodeAddr(targetAddr)
+	if err != nil {
+		return err
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	if padLen > 512 {
+		padLen = 512
+	}
+	hdrLen := 6 + len(enc) + padLen
+	buf := make([]byte, hdrLen+len(data))
+	buf[0] = Version2
+	buf[1] = TypeOpenTCP
+	binary.BigEndian.PutUint16(buf[2:4], uint16(len(enc)))
+	copy(buf[4:4+len(enc)], enc)
+	binary.BigEndian.PutUint16(buf[4+len(enc):6+len(enc)], uint16(padLen))
+	if padLen > 0 {
+		_, _ = rand.Read(buf[6+len(enc) : hdrLen])
+	}
+	copy(buf[hdrLen:], data)
 	_, err = w.Write(buf)
 	return err
 }
@@ -385,27 +434,22 @@ func BuildClientTLSConfig(sni string, insecure bool, pinSHA256 string, nextProto
 var ErrReorderOverflow = errors.New("whynet reorder window exceeded")
 
 type ReorderBuffer struct {
-	mu           sync.Mutex
-	cond         *sync.Cond
-	nextSeq      uint32
-	pending      map[uint32][]byte
-	pendingBytes int
-	maxBytes     int
-	maxChunks    int
-	ready        [][]byte
-	cur          []byte
-	finSet       bool
-	finSeq       uint32
-	closed       bool
-	err          error
+	mu      sync.Mutex
+	cond    *sync.Cond
+	nextSeq uint32
+	pending map[uint32][]byte
+	ready   [][]byte
+	cur     []byte
+	finSet  bool
+	finSeq  uint32
+	closed  bool
+	err     error
 }
 
 func NewReorderBuffer() *ReorderBuffer {
 	rb := &ReorderBuffer{
-		nextSeq:   1,
-		pending:   make(map[uint32][]byte),
-		maxBytes:  whynetReorderBudgetBytes(),
-		maxChunks: whynetReorderChunks(),
+		nextSeq: 1,
+		pending: make(map[uint32][]byte),
 	}
 	rb.cond = sync.NewCond(&rb.mu)
 	return rb
@@ -423,7 +467,10 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 	if _, exists := rb.pending[seq]; exists {
 		return nil
 	}
-	if seq-rb.nextSeq >= uint32(rb.maxChunks) || len(rb.pending) >= rb.maxChunks || rb.pendingBytes+len(data) > rb.maxBytes {
+	if seq-rb.nextSeq >= uint32(MaxReorderChunks) || len(rb.pending) >= MaxReorderChunks {
+		return ErrReorderOverflow
+	}
+	if len(rb.pending) > 0 && rb.pendingBytesLocked()+len(data) > MaxReorderBytes {
 		return ErrReorderOverflow
 	}
 	if seq == rb.nextSeq {
@@ -435,11 +482,18 @@ func (rb *ReorderBuffer) Push(seq uint32, data []byte) error {
 		rb.cond.Broadcast()
 		return nil
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	rb.pending[seq] = cp
-	rb.pendingBytes += len(cp)
+	// Take ownership of data (it is a freshly allocated frame payload): this
+	// removes a full copy on the out-of-order path.
+	rb.pending[seq] = data
 	return nil
+}
+
+func (rb *ReorderBuffer) pendingBytesLocked() int {
+	total := 0
+	for _, chunk := range rb.pending {
+		total += len(chunk)
+	}
+	return total
 }
 
 func (rb *ReorderBuffer) PushFin(finSeq uint32) {
@@ -474,7 +528,6 @@ func (rb *ReorderBuffer) drainLocked() {
 			break
 		}
 		delete(rb.pending, rb.nextSeq)
-		rb.pendingBytes -= len(chunk)
 		if len(chunk) > 0 {
 			rb.ready = append(rb.ready, chunk)
 		}
