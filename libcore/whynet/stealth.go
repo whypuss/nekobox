@@ -648,7 +648,8 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	isQUIC1RTT := (p[0]&0x80) == 0 && p[0] != StealthCtrlPrefix
-	if isQUIC1RTT && len(p) <= pktFECMaxDataSize && s.pktFECEnabled.Load() {
+	loss := math.Float64frombits(s.lossRateBits.Load())
+	if isQUIC1RTT && len(p) <= pktFECMaxDataSize && s.pktFECEnabled.Load() && loss >= PktFECDeactivateLoss {
 		s.clientFECMu.Lock()
 		enc := s.pktFECEnc
 		s.clientFECMu.Unlock()
@@ -667,11 +668,9 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	err := s.writeEncodedOrFrag(p, addr, p[0] != StealthCtrlPrefix)
-	if err == nil && len(p) <= TailDupMaxPayload && p[0] != StealthCtrlPrefix {
-		if math.Float64frombits(s.lossRateBits.Load()) >= TailDupLossThreshold {
-			_ = s.writeEncodedOrFrag(p, addr, true)
-			s.tailDupSent.Add(1)
-		}
+	if err == nil && len(p) <= TailDupMaxPayload && p[0] != StealthCtrlPrefix && loss >= TailDupLossThreshold {
+		_ = s.writeEncodedOrFrag(p, addr, true)
+		s.tailDupSent.Add(1)
 	}
 	if err != nil {
 		return 0, err

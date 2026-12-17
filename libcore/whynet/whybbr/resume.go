@@ -121,5 +121,12 @@ func (c *PathCache) Store(key string, hint ResumeHint) {
 			}
 		}
 	}
+	if existing, ok := c.entries[key]; ok && now.Sub(existing.UpdatedAt) <= c.ttl {
+		// Smoothly decay rather than letting a single lower-throughput session instantly erase
+		// a high-capacity path hint, while still adapting within 2-3 runs if capacity dropped.
+		if hint.Bandwidth < existing.Bandwidth {
+			hint.Bandwidth = Bandwidth(0.70*float64(existing.Bandwidth) + 0.30*float64(hint.Bandwidth))
+		}
+	}
 	c.entries[key] = hint
 }
