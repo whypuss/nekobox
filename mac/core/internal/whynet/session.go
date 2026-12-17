@@ -395,7 +395,7 @@ func newHybridClient(d N.Dialer, opts Options) (*hybridClient, error) {
 		redialUDPCh:   make(chan struct{}, 1),
 	}
 	c.nextStreamID.Store(1)
-	maxVisionIdle := 2
+	maxVisionIdle := 4
 	if whynetLowMemory() {
 		maxVisionIdle = 1
 	}
@@ -657,7 +657,7 @@ connected:
 		}()
 	}
 	if c.mode == ModeBond || (c.mode == ModeHybrid && !whynetLowMemory()) {
-		c.vision.Prewarm(c.ctx, 2)
+		c.vision.Prewarm(c.ctx, 4)
 	} else if c.mode == ModeHybrid || c.mode == ModeTLS {
 		c.vision.Prewarm(c.ctx, 1)
 	}
@@ -952,6 +952,7 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 			dialCtx, cancelFirst = context.WithTimeout(ctx, 4*time.Second)
 		}
 	}
+	dialT0 := time.Now()
 	qconn, err := quic.Dial(dialCtx, stealthPktConn, remoteAddr, tlsConf, qcfg)
 	if cancelFirst != nil {
 		cancelFirst()
@@ -965,6 +966,7 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 			DefaultMTUPathCache.Store(remoteAddr.String(), safeWire)
 			SetStealthMaxSafeWire(stealthPktConn, safeWire)
 			SendMTUHint(stealthPktConn, remoteAddr, safeWire)
+			dialT0 = time.Now()
 			qconn, err = quic.Dial(ctx, stealthPktConn, remoteAddr, tlsConf, qcfg)
 		}
 	}
@@ -972,6 +974,7 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 		_ = stealthPktConn.Close()
 		return err
 	}
+	handshakeRTT := time.Since(dialT0)
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
@@ -1007,6 +1010,7 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 	_ = stream.SetWriteDeadline(time.Time{})
 
 	l := newLane(laneUDP, stream, qconn, stealthPktConn)
+	l.recordRTT(handshakeRTT)
 	_ = basePktConn // closed transitively by stealthPktConn.Close()
 	l.stealthPC = stealthPktConn
 	applyWhyUDPCongestion(qconn, c.upMbps, l.setLossRate)
@@ -1539,8 +1543,8 @@ func (c *hybridClient) openVisionTCP(ctx context.Context, targetAddr string, all
 		}
 	}
 	// Replenish pre-warmed WhyTLS-Vision standby pool asynchronously so next stream is 0-RTT!
-	if !whynetLowMemory() && c.activeVision.Load() < 6 {
-		c.vision.Prewarm(c.ctx, 2)
+	if !whynetLowMemory() && c.activeVision.Load() < 8 {
+		c.vision.Prewarm(c.ctx, 4)
 	}
 	c.activeVision.Add(1)
 	return NewClientVisionConn(
@@ -1598,15 +1602,20 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 		// ModeBond (Opt-in — Simultaneous UDP+TCP Bonding for dual-policer ISPs):
 		//   - Stripes concurrent flows across 2x WhyUDP + WhyTLS-Vision via EWMA goodput!
 		useVision := false
+		allowColdVision := false
+		udpMinRTT := time.Duration(ul.minRttNs.Load())
 		if ul.isMelted(tl) && (visionReady || tlsOK) {
 			useVision = true
+		} else if c.mode == ModeHybrid && udpMinRTT > 0 && udpMinRTT < 65*time.Millisecond {
+			useVision = true
+			allowColdVision = true
 		} else if c.mode == ModeHybrid && !whynetLowMemory() {
 			activeUDP := int(c.activeNative.Load())
 			activeVis := int(c.activeVision.Load())
-			if activeUDP >= 2 && visionReady && activeVis < 2 {
+			if activeUDP >= 2 && visionReady && activeVis < 4 {
 				useVision = true
-			} else if activeUDP >= 2 && !visionReady && activeVis < 2 {
-				c.vision.Prewarm(c.ctx, 2)
+			} else if activeUDP >= 2 && !visionReady && activeVis < 4 {
+				c.vision.Prewarm(c.ctx, 4)
 			}
 		} else if c.mode == ModeBond {
 			activeUDP := int(c.activeNative.Load())
@@ -1629,7 +1638,7 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 		}
 
 		if useVision {
-			if conn, err := c.openVisionTCP(ctx, targetAddr, false); err == nil {
+			if conn, err := c.openVisionTCP(ctx, targetAddr, allowColdVision); err == nil {
 				return conn, nil
 			}
 		}
