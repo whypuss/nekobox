@@ -19,6 +19,7 @@ import (
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/congestion"
+	bbr2 "github.com/sagernet/sing-quic/congestion_meta2"
 	hycong "github.com/sagernet/sing-quic/hysteria/congestion"
 	singbufio "github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -382,7 +383,7 @@ func newHybridClient(d N.Dialer, opts Options) (*hybridClient, error) {
 }
 
 func (c *hybridClient) maxUDPLanes() int {
-	if whynetLowMemory() || c.mode == ModeTLS {
+	if whynetLowMemory() || c.mode == ModeTLS || c.mode == ModeHybrid {
 		return 1
 	}
 	return 2
@@ -821,11 +822,8 @@ func applyWhyUDPCongestion(qconn *quic.Conn, mbps uint32, onLoss func(float64)) 
 		return
 	}
 	const initMSS = congestion.ByteCount(1320)
-	// Brutal ignores packet loss entirely and blasts at the configured rate. On a
-	// small NAT VPS that means conntrack/softirq saturation and a frozen box, so
-	// it is opt-in only (WHYNET_CC=brutal). Default is WhyBBRv3.5, which fills fast
-	// 5G/cross-border links smoothly without 1.04s sawtooth or shallow-queue drops.
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_CC")), "brutal") && mbps > 0 {
+	ccEnv := strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_CC")))
+	if ccEnv == "brutal" && mbps > 0 {
 		rate := mbps
 		if rate > 300 {
 			rate = 300
@@ -837,20 +835,28 @@ func applyWhyUDPCongestion(qconn *quic.Conn, mbps uint32, onLoss func(float64)) 
 		qconn.SetCongestionControl(hycong.NewBrutalSender(bps, initMSS, false, nil))
 		return
 	}
-	// WhyBBRv3.5 (16-RTT 1.15x/0.90x flat cruise + 0.5x BDP ProbeRTT + HyStart++/Policer + Loss Fate + RFC 9959 Careful Resume).
-	sender := whybbr.NewBbrSenderWithProfile(initMSS, whybbr.ProfileWhyNet)
-	if cacheKey := whybbr.KeyFromAddr(qconn.RemoteAddr()); cacheKey != "" {
-		if hint, ok := whybbr.DefaultPathCache.Lookup(cacheKey); ok {
-			sender.SetResumeHint(hint)
+	if ccEnv == "bbr3" {
+		sender := whybbr.NewBbrSenderWithProfile(initMSS, whybbr.ProfileWhyNet)
+		if cacheKey := whybbr.KeyFromAddr(qconn.RemoteAddr()); cacheKey != "" {
+			if hint, ok := whybbr.DefaultPathCache.Lookup(cacheKey); ok {
+				sender.SetResumeHint(hint)
+			}
+			sender.SetHintCallback(func(h whybbr.ResumeHint) {
+				whybbr.DefaultPathCache.Store(cacheKey, h)
+			})
 		}
-		sender.SetHintCallback(func(h whybbr.ResumeHint) {
-			whybbr.DefaultPathCache.Store(cacheKey, h)
-		})
+		if onLoss != nil {
+			sender.SetLossCallback(onLoss)
+		}
+		qconn.SetCongestionControl(sender)
+		return
 	}
-	if onLoss != nil {
-		sender.SetLossCallback(onLoss)
+	// Default: proven QUICHE BBR (bbr2 ProfileStandard).
+	profile := bbr2.ProfileStandard
+	if whynetLowMemory() {
+		profile = bbr2.ProfileConservative
 	}
-	qconn.SetCongestionControl(sender)
+	qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
 }
 
 func (c *hybridClient) dialUDP(ctx context.Context) error {
