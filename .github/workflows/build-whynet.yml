@@ -32,6 +32,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Sync Android APK Version with Release Tag
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            sed -i "s/^VERSION_NAME=.*/VERSION_NAME=${VER}/" nb4a.properties
+            sed -i "s/^PRE_VERSION_NAME=.*/PRE_VERSION_NAME=pre-${VER}/" nb4a.properties
+          fi
+          cat nb4a.properties
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:

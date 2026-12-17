@@ -109,11 +109,16 @@ func SelectBestECMPUDP(
 				sentTimes[p] = now
 				nonce := (uint64(i) << 56) | (uint64(p) << 48) | (uint64(now.UnixNano()) & 0x0000FFFFFFFFFFFF)
 				nonces[p] = nonce
-				var req [10]byte
+				padLen := RandIntn(49)
+				req := make([]byte, 14+padLen)
 				req[0] = StealthCtrlPrefix
 				req[1] = StealthCtrlECMPReq
 				binary.BigEndian.PutUint64(req[2:10], nonce)
-				_, _ = c.stealthPC.WriteTo(req[:], c.raddr)
+				binary.BigEndian.PutUint32(req[10:14], uint32(CurrentAuthBucket(now)))
+				if padLen > 0 {
+					fillUniformNoise(req[14:], nonce^uint64(padLen))
+				}
+				_, _ = c.stealthPC.WriteTo(req, c.raddr)
 			}
 
 			// Collect echoes until probeCtx expires or all echoes for this socket arrive.

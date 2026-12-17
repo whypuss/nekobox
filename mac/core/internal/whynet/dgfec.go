@@ -36,6 +36,10 @@ const (
 	dgFECFlushTimeout = 15 * time.Millisecond
 )
 
+func IsDatagramFECPacket(raw []byte) bool {
+	return len(raw) >= dgFECHeaderSize && raw[0] == dgFECMagic0 && raw[1] == dgFECMagic1
+}
+
 var (
 	gfExp [512]byte
 	gfLog [256]byte

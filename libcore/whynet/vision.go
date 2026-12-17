@@ -11,6 +11,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
 )
 
 const (
@@ -279,6 +282,16 @@ func (v *VisionConn) Read(p []byte) (int, error) {
 		v.rxRem = dataLen
 		v.rxPad = padLen
 	}
+}
+
+func (v *VisionConn) ReadBuffer(buffer *buf.Buffer) error {
+	_, err := buffer.ReadOnceFrom(v)
+	return err
+}
+
+func (v *VisionConn) WriteBuffer(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	return common.Error(v.Write(buffer.Bytes()))
 }
 
 func (v *VisionConn) CloseWrite() error {

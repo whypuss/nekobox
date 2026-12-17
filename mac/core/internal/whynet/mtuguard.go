@@ -40,9 +40,9 @@ const (
 	// [0x00][0x08][2B maxSafeWireSize]
 	StealthCtrlMTUHint byte = 0x08
 
-	stealthSizeCtrlHeader = 12 // [0x00][0x05/0x06][8B nonce][2B wireSize]
+	stealthSizeCtrlHeader = 16 // [0x00][0x05/0x06][8B nonce][2B wireSize][4B authBucket]
 	stealthFragHeaderSize = 6  // [0x00][0x07][2B fragID][1B partIdx][1B totalParts]
-	stealthMTUHintSize    = 4  // [0x00][0x08][2B maxSafeWireSize]
+	stealthMTUHintSize    = 8  // [0x00][0x08][2B maxSafeWireSize][4B authBucket]
 
 	MinSafeWireSize      = 512
 	fragRingSlots        = 32
@@ -174,6 +174,7 @@ func buildSizeCtrlPacket(subType byte, nonce uint64, targetWireSize int) []byte 
 	pkt[1] = subType
 	binary.BigEndian.PutUint64(pkt[2:10], nonce)
 	binary.BigEndian.PutUint16(pkt[10:12], uint16(targetWireSize))
+	binary.BigEndian.PutUint32(pkt[12:16], uint32(CurrentAuthBucket(time.Now())))
 	if innerLen > stealthSizeCtrlHeader {
 		fillUniformNoise(pkt[stealthSizeCtrlHeader:], nonce^uint64(targetWireSize)<<32^uint64(subType))
 	}
@@ -409,6 +410,7 @@ func SendMTUHint(pc net.PacketConn, raddr net.Addr, safeWire int) {
 	hint[0] = StealthCtrlPrefix
 	hint[1] = StealthCtrlMTUHint
 	binary.BigEndian.PutUint16(hint[2:4], uint16(safeWire))
+	binary.BigEndian.PutUint32(hint[4:8], uint32(CurrentAuthBucket(time.Now())))
 	_ = s.writeRawStealthNoFrag(hint[:], raddr)
 	_ = s.writeRawStealthNoFrag(hint[:], raddr)
 }

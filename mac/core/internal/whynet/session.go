@@ -21,6 +21,8 @@ import (
 	"github.com/sagernet/quic-go/congestion"
 	bbr2 "github.com/sagernet/sing-quic/congestion_meta2"
 	hycong "github.com/sagernet/sing-quic/hysteria/congestion"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
 	singbufio "github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -48,8 +50,9 @@ type lane struct {
 	quicConn  *quic.Conn
 	pktConn   net.PacketConn
 	stealthPC net.PacketConn
-	fecEnc    *DatagramFECEncoder
-	fecDec    *DatagramFECDecoder
+	fecMu     sync.Mutex
+	fecEnc    atomic.Pointer[DatagramFECEncoder]
+	fecDec    atomic.Pointer[DatagramFECDecoder]
 	writeMu   sync.Mutex
 
 	healthy        atomic.Bool
@@ -69,15 +72,6 @@ func newLane(kind laneKind, rwc io.ReadWriteCloser, qconn *quic.Conn, pconn net.
 	l := &lane{kind: kind, rwc: rwc, quicConn: qconn, pktConn: pconn}
 	if kind == laneTLS {
 		l.bw = bufio.NewWriterSize(rwc, 128*1024)
-	}
-	if kind == laneUDP && qconn != nil {
-		l.fecEnc = NewDatagramFECEncoder(func(b []byte) error {
-			if !l.isHealthy() || l.quicConn == nil {
-				return io.ErrClosedPipe
-			}
-			return l.quicConn.SendDatagram(b)
-		})
-		l.fecDec = NewDatagramFECDecoder()
 	}
 	l.healthy.Store(true)
 	now := time.Now().UnixNano()
@@ -124,12 +118,39 @@ func (l *lane) dataIdleDuration() time.Duration {
 
 func (l *lane) isHealthy() bool { return l != nil && l.healthy.Load() && !l.closed.Load() }
 
+func (l *lane) enableDatagramFEC(on bool) {
+	if l == nil || l.quicConn == nil {
+		return
+	}
+	if !on {
+		if enc := l.fecEnc.Load(); enc != nil {
+			enc.SetEnabled(false)
+		}
+		return
+	}
+	l.fecMu.Lock()
+	enc := l.fecEnc.Load()
+	if enc == nil && !l.closed.Load() {
+		enc = NewDatagramFECEncoder(func(b []byte) error {
+			if !l.isHealthy() || l.quicConn == nil {
+				return io.ErrClosedPipe
+			}
+			return l.quicConn.SendDatagram(b)
+		})
+		l.fecEnc.Store(enc)
+	}
+	l.fecMu.Unlock()
+	if enc != nil {
+		enc.SetEnabled(true)
+	}
+}
+
 func (l *lane) setLossRate(loss float64) {
 	if l == nil {
 		return
 	}
-	if l.fecEnc != nil {
-		l.fecEnc.SetLossRate(loss)
+	if enc := l.fecEnc.Load(); enc != nil {
+		enc.SetLossRate(loss)
 	}
 	if l.stealthPC != nil {
 		SetStealthLossRate(l.stealthPC, loss)
@@ -141,8 +162,8 @@ func (l *lane) close() error {
 		return nil
 	}
 	l.healthy.Store(false)
-	if l.fecEnc != nil {
-		l.fecEnc.Close()
+	if enc := l.fecEnc.Load(); enc != nil {
+		enc.Close()
 	}
 	err := l.rwc.Close()
 	if l.quicConn != nil {
@@ -635,7 +656,7 @@ connected:
 			_ = c.dialUDPSecondary(dctx)
 		}()
 	}
-	if c.mode == ModeBond {
+	if c.mode == ModeBond || (c.mode == ModeHybrid && !whynetLowMemory()) {
 		c.vision.Prewarm(c.ctx, 2)
 	} else if c.mode == ModeHybrid || c.mode == ModeTLS {
 		c.vision.Prewarm(c.ctx, 1)
@@ -821,7 +842,7 @@ func applyWhyUDPCongestion(qconn *quic.Conn, mbps uint32, onLoss func(float64)) 
 	if qconn == nil {
 		return
 	}
-	const initMSS = congestion.ByteCount(1320)
+	const initMSS = congestion.ByteCount(1252)
 	ccEnv := strings.ToLower(strings.TrimSpace(os.Getenv("WHYNET_CC")))
 	if ccEnv == "brutal" && mbps > 0 {
 		rate := mbps
@@ -880,7 +901,7 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 		return singbufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), nil
 	}
 	numPaths := 1
-	if isPrimary {
+	if isPrimary && (strings.TrimSpace(os.Getenv("WHYNET_ECMP")) == "3" || strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_ECMP")), "true")) {
 		numPaths = DefaultECMPProbePaths
 		if whynetLowMemory() {
 			numPaths = 2
@@ -896,8 +917,7 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 		SetStealthMaxSafeWire(stealthPktConn, cachedSafeWire)
 		SendMTUHint(stealthPktConn, remoteAddr, cachedSafeWire)
 	}
-	// Expand Android kernel UDP SO_RCVBUF/SO_SNDBUF via common.Cast unwrap so high-BDP
-	// download bursts do not overflow Android's tiny default 208KB UDP socket buffer!
+	// Expand kernel UDP SO_RCVBUF/SO_SNDBUF via common.Cast unwrap.
 	if sb, ok := stealthPktConn.(interface {
 		SetReadBuffer(int) error
 		SetWriteBuffer(int) error
@@ -916,8 +936,8 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 		HandshakeIdleTimeout:           8 * time.Second,
 		MaxIdleTimeout:                 45 * time.Second,
 		KeepAlivePeriod:                15 * time.Second,
-		InitialPacketSize:              1320,
-		DisablePathMTUDiscovery:        true,
+		InitialPacketSize:              1252,
+		DisablePathMTUDiscovery:        false,
 		MaxIncomingStreams:             1024,
 		InitialStreamReceiveWindow:     uint64(whynetQUICStreamWindow()),
 		MaxStreamReceiveWindow:         uint64(whynetQUICStreamWindow() * 4),
@@ -927,7 +947,7 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 	}
 	dialCtx := ctx
 	var cancelFirst context.CancelFunc
-	if ecmpRTT > 0 && !hasCachedWire {
+	if !hasCachedWire {
 		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) >= 5*time.Second {
 			dialCtx, cancelFirst = context.WithTimeout(ctx, 4*time.Second)
 		}
@@ -936,8 +956,12 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 	if cancelFirst != nil {
 		cancelFirst()
 	}
-	if err != nil && ecmpRTT > 0 && ctx.Err() == nil {
-		if safeWire, ok := ProbeSafeWireSize(ctx, stealthPktConn, remoteAddr, DialBlackholeSizeSteps, ecmpRTT, true); ok && safeWire < MaxStealthUDPPacketSize {
+	if err != nil && ctx.Err() == nil && !hasCachedWire {
+		probeRTT := ecmpRTT
+		if probeRTT <= 0 {
+			probeRTT = 150 * time.Millisecond
+		}
+		if safeWire, ok := ProbeSafeWireSize(ctx, stealthPktConn, remoteAddr, DialBlackholeSizeSteps, probeRTT, true); ok && safeWire < MaxStealthUDPPacketSize {
 			DefaultMTUPathCache.Store(remoteAddr.String(), safeWire)
 			SetStealthMaxSafeWire(stealthPktConn, safeWire)
 			SendMTUHint(stealthPktConn, remoteAddr, safeWire)
@@ -964,34 +988,27 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 		UpMbps:     c.upMbps,
 		DownMbps:   c.downMbps,
 	}
+	helloFlags := uint8(FlagPadded)
+	if os.Getenv("WHYNET_FEC") == "1" || strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_CC")), "bbr3") {
+		helloFlags |= FlagDatagramFEC | FlagPacketFEC
+	}
 	helloPad := 32 + RandIntn(97)
-	_ = stream.SetDeadline(time.Now().Add(8 * time.Second))
+	_ = stream.SetWriteDeadline(time.Now().Add(8 * time.Second))
 	if err := WriteFrame(stream, &Frame{
 		Version: Version2,
 		Type:    TypeHello,
-		Flags:   FlagPadded | FlagDatagramFEC | FlagPacketFEC,
+		Flags:   helloFlags,
 		Payload: WrapPaddedPayload(EncodeHello(hello), helloPad),
 	}); err != nil {
 		_ = qconn.CloseWithError(0, "")
 		_ = stealthPktConn.Close()
 		return err
 	}
-	ack, err := ReadFrame(stream)
-	_ = stream.SetDeadline(time.Time{})
-	if err != nil || ack.Type != TypeHelloAck {
-		_ = qconn.CloseWithError(0, "")
-		_ = stealthPktConn.Close()
-		return errors.New("whynet quic auth rejected")
-	}
+	_ = stream.SetWriteDeadline(time.Time{})
+
 	l := newLane(laneUDP, stream, qconn, stealthPktConn)
 	_ = basePktConn // closed transitively by stealthPktConn.Close()
 	l.stealthPC = stealthPktConn
-	if ack.Flags&FlagDatagramFEC != 0 && l.fecEnc != nil {
-		l.fecEnc.SetEnabled(true)
-	}
-	if ack.Flags&FlagPacketFEC != 0 {
-		SetStealthPacketFEC(stealthPktConn, true)
-	}
 	applyWhyUDPCongestion(qconn, c.upMbps, l.setLossRate)
 	if isPrimary {
 		c.attachLane(l)
@@ -1141,9 +1158,9 @@ func (c *hybridClient) probeLoop() {
 
 		var nextWait, minIdle, silentTimeout time.Duration
 		if active {
-			nextWait = time.Duration(2500+RandIntn(3000)) * time.Millisecond
-			minIdle = 2500 * time.Millisecond
-			silentTimeout = 10 * time.Second
+			nextWait = time.Duration(4000+RandIntn(3000)) * time.Millisecond
+			minIdle = 4 * time.Second
+			silentTimeout = 12 * time.Second
 		} else {
 			nextWait = time.Duration(8000+RandIntn(8000)) * time.Millisecond
 			minIdle = 7 * time.Second
@@ -1325,8 +1342,8 @@ func (c *hybridClient) sendUDP(assocID uint32, targetAddr string, payload []byte
 		c.laneMu.RUnlock()
 		if ul != nil && ul.quicConn != nil && ul.isHealthy() {
 			var derr error
-			if ul.fecEnc != nil {
-				derr = ul.fecEnc.Send(packed)
+			if enc := ul.fecEnc.Load(); enc != nil {
+				derr = enc.Send(packed)
 			} else {
 				derr = ul.quicConn.SendDatagram(packed)
 			}
@@ -1382,6 +1399,12 @@ func (c *hybridClient) readLoop(l *lane) {
 		l.touchRx()
 		switch f.Type {
 		case TypeHelloAck:
+			if f.Flags&FlagDatagramFEC != 0 {
+				l.enableDatagramFEC(true)
+			}
+			if f.Flags&FlagPacketFEC != 0 && l.stealthPC != nil {
+				SetStealthPacketFEC(l.stealthPC, true)
+			}
 			continue
 		case TypePing:
 			padLen := 24 + RandIntn(73)
@@ -1461,8 +1484,19 @@ func (c *hybridClient) datagramLoop(l *lane) {
 		if err != nil {
 			return
 		}
-		if l.fecDec != nil {
-			for _, decoded := range l.fecDec.Decode(b) {
+		if dec := l.fecDec.Load(); dec != nil {
+			for _, decoded := range dec.Decode(b) {
+				c.deliverUDP(decoded)
+			}
+		} else if IsDatagramFECPacket(b) {
+			l.fecMu.Lock()
+			dec := l.fecDec.Load()
+			if dec == nil {
+				dec = NewDatagramFECDecoder()
+				l.fecDec.Store(dec)
+			}
+			l.fecMu.Unlock()
+			for _, decoded := range dec.Decode(b) {
 				c.deliverUDP(decoded)
 			}
 		} else {
@@ -1566,6 +1600,14 @@ func (c *hybridClient) openTCP(ctx context.Context, targetAddr string) (net.Conn
 		useVision := false
 		if ul.isMelted(tl) && (visionReady || tlsOK) {
 			useVision = true
+		} else if c.mode == ModeHybrid && !whynetLowMemory() {
+			activeUDP := int(c.activeNative.Load())
+			activeVis := int(c.activeVision.Load())
+			if activeUDP >= 2 && visionReady && activeVis < 2 {
+				useVision = true
+			} else if activeUDP >= 2 && !visionReady && activeVis < 2 {
+				c.vision.Prewarm(c.ctx, 2)
+			}
 		} else if c.mode == ModeBond {
 			activeUDP := int(c.activeNative.Load())
 			activeVis := int(c.activeVision.Load())
@@ -1618,6 +1660,18 @@ func (c *hybridClient) openNativeQUICStream(ctx context.Context, ul *lane, targe
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errSessionBroken, err)
 		}
+	}
+	if ul.idleDuration() > 4*time.Second {
+		go func(l *lane) {
+			var ts [8]byte
+			binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
+			_ = l.writeFrame(&Frame{
+				Version: Version2,
+				Type:    TypePing,
+				Flags:   FlagHighPrio | FlagPadded,
+				Payload: WrapPaddedPayload(ts[:], 24+RandIntn(49)),
+			})
+		}(ul)
 	}
 	c.activeNative.Add(1)
 	ul.activeStreams.Add(1)
@@ -1687,8 +1741,19 @@ func (n *nativeQUICConn) Read(p []byte) (int, error) {
 	nr, err := n.stream.Read(p)
 	if nr > 0 {
 		n.client.udpBytes.Add(uint64(nr))
+		n.lane.touchRx()
 	}
 	return nr, err
+}
+
+func (n *nativeQUICConn) ReadBuffer(buffer *buf.Buffer) error {
+	_, err := buffer.ReadOnceFrom(n)
+	return err
+}
+
+func (n *nativeQUICConn) WriteBuffer(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	return common.Error(n.Write(buffer.Bytes()))
 }
 
 func (n *nativeQUICConn) Write(p []byte) (int, error) {

@@ -27,6 +27,8 @@ import (
 const (
 	StealthUDPHeaderSize    = 19
 	MaxStealthUDPPacketSize = 1350
+	MaxInnerQUICPacketSize  = 1432
+	MaxOuterUDPPacketSize   = MaxInnerQUICPacketSize + StealthUDPHeaderSize // 1451B
 
 	StealthCtrlPrefix    byte = 0x00
 	StealthCtrlECMPReq   byte = 0x01
@@ -429,9 +431,27 @@ func (s *StealthPacketConn) keystreamBlock(hdrByte byte, salt [8]byte, totalLen 
 	return blake2b.Sum256(in[:])
 }
 
+func (s *StealthPacketConn) ctrlPayloadTag(hdrByte byte, salt [8]byte, totalLen int, encLen uint16, maskedPayload []byte) [8]byte {
+	h, _ := blake2b.New256(s.key[:])
+	var hdr [14]byte
+	hdr[0] = 'C'
+	hdr[1] = hdrByte
+	copy(hdr[2:10], salt[:])
+	binary.BigEndian.PutUint16(hdr[10:12], uint16(totalLen))
+	binary.BigEndian.PutUint16(hdr[12:14], encLen)
+	_, _ = h.Write(hdr[:])
+	_, _ = h.Write(maskedPayload)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	var tag [8]byte
+	copy(tag[:], sum[:8])
+	return tag
+}
+
 func (s *StealthPacketConn) encodePacket(dst, p []byte, allowPad bool) int {
 	salt := s.nextSalt()
 	isLongHeader := (p[0] & 0x80) != 0
+	isCtrl := p[0] == StealthCtrlPrefix
 
 	padLen := 0
 	if isLongHeader && allowPad {
@@ -454,14 +474,13 @@ func (s *StealthPacketConn) encodePacket(dst, p []byte, allowPad bool) int {
 	copy(out[1:9], salt[:])
 
 	ks0 := s.keystreamBlock(hdrByte, salt, totalLen, 0)
-	copy(out[9:17], ks0[24:32])
 	encLen := uint16(len(p)) ^ binary.BigEndian.Uint16(ks0[0:2])
 	binary.BigEndian.PutUint16(out[17:19], encLen)
 
 	dstPayload := out[StealthUDPHeaderSize : StealthUDPHeaderSize+len(p)]
 	copy(dstPayload, p)
 
-	if isLongHeader {
+	if isLongHeader || isCtrl {
 		n := len(dstPayload)
 		first := 22
 		if first > n {
@@ -484,15 +503,22 @@ func (s *StealthPacketConn) encodePacket(dst, p []byte, allowPad bool) int {
 			}
 			off = lim
 		}
-		padDst := out[StealthUDPHeaderSize+len(p):]
-		poff := 0
-		for poff < len(padDst) {
-			ks := s.keystreamBlock(hdrByte, salt, totalLen, blk)
-			blk++
-			copied := copy(padDst[poff:], ks[:])
-			poff += copied
+		if isLongHeader {
+			padDst := out[StealthUDPHeaderSize+len(p):]
+			poff := 0
+			for poff < len(padDst) {
+				ks := s.keystreamBlock(hdrByte, salt, totalLen, blk)
+				blk++
+				copied := copy(padDst[poff:], ks[:])
+				poff += copied
+			}
+			copy(out[9:17], ks0[24:32])
+		} else {
+			tag := s.ctrlPayloadTag(hdrByte, salt, totalLen, encLen, dstPayload)
+			copy(out[9:17], tag[:])
 		}
 	} else {
+		copy(out[9:17], ks0[24:32])
 		lim := 22
 		if lim > len(dstPayload) {
 			lim = len(dstPayload)
@@ -516,18 +542,27 @@ func (s *StealthPacketConn) decodePacketInPlace(raw []byte) (int, bool) {
 	encLen := binary.BigEndian.Uint16(raw[17:19])
 
 	ks0 := s.keystreamBlock(hdrByte, salt, n, 0)
-	if subtle.ConstantTimeCompare(gotTag, ks0[24:32]) != 1 {
-		return 0, false
-	}
 	origLen := int(encLen ^ binary.BigEndian.Uint16(ks0[0:2]))
 	if origLen <= 0 || StealthUDPHeaderSize+origLen > n {
 		return 0, false
 	}
 	firstByte := raw[StealthUDPHeaderSize] ^ ks0[2]
+	isCtrl := firstByte == StealthCtrlPrefix
 	isLongHeader := (firstByte & 0x80) != 0
 
+	if isCtrl {
+		expTag := s.ctrlPayloadTag(hdrByte, salt, n, encLen, raw[StealthUDPHeaderSize:StealthUDPHeaderSize+origLen])
+		if subtle.ConstantTimeCompare(gotTag, expTag[:]) != 1 {
+			return 0, false
+		}
+	} else {
+		if subtle.ConstantTimeCompare(gotTag, ks0[24:32]) != 1 {
+			return 0, false
+		}
+	}
+
 	copy(raw[:origLen], raw[StealthUDPHeaderSize:StealthUDPHeaderSize+origLen])
-	if isLongHeader {
+	if isLongHeader || isCtrl {
 		first := 22
 		if first > origLen {
 			first = origLen
@@ -649,6 +684,11 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		s.clientRAddr.Store(addr)
 	}
 
+	// DPLPMTUD safe ceiling guard: keep outer wire <= 1451B (fits quic-go's 1452B buffer & 1500B IPv6 MTU).
+	if p[0] != StealthCtrlPrefix && len(p) > MaxInnerQUICPacketSize && s.maxSafeWire.Load() == 0 {
+		return len(p), nil
+	}
+
 	isQUIC1RTT := (p[0]&0x80) == 0 && p[0] != StealthCtrlPrefix
 	loss := math.Float64frombits(s.lossRateBits.Load())
 	if isQUIC1RTT && len(p) <= pktFECMaxDataSize && s.pktFECEnabled.Load() && loss >= PktFECDeactivateLoss {
@@ -758,7 +798,7 @@ func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if rec, ok := s.popRecovered(); ok {
 		return copy(p, rec.data), rec.addr, nil
 	}
-	if len(p) >= MaxStealthUDPPacketSize+64 {
+	if len(p) >= MaxOuterUDPPacketSize {
 		for {
 			n, addr, err := s.PacketConn.ReadFrom(p)
 			if err != nil {

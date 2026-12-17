@@ -5,203 +5,111 @@ package whynet
 import (
 	"net"
 	"os"
+	"sync"
 	"syscall"
 
 	"github.com/sagernet/sing/common"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/sys/unix"
 )
 
-type oobUDPConn interface {
+const stealthReadBatchSize = 32
+
+type batchUDPConn interface {
 	net.PacketConn
 	SyscallConn() (syscall.RawConn, error)
-	SetReadBuffer(int) error
-	SetWriteBuffer(int) error
-	ReadMsgUDP(b, oob []byte) (n, oobn, flags int, addr *net.UDPAddr, err error)
-	WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oobn int, err error)
 }
 
-type oobStealthPacketConn struct {
+// batchStealthPacketConn accelerates Linux/OpenWrt reads with internal recvmmsg batching
+// without exposing SyscallConn() to quic-go v0.66+ (which would bypass stealth encryption).
+type batchStealthPacketConn struct {
 	*StealthPacketConn
-	udp oobUDPConn
-	bc  *ipv4.PacketConn
+	bc         *ipv4.PacketConn
+	remoteAddr net.Addr
+
+	readMu  sync.Mutex
+	msgs    []ipv4.Message
+	bufs    [stealthReadBatchSize][MaxOuterUDPPacketSize + 64]byte
+	readPos int
+	readCnt int
 }
 
 func wrapStealthOOB(s *StealthPacketConn, base net.PacketConn) net.PacketConn {
-	if os.Getenv("WHYNET_OOB") == "1" {
-		if u, ok := common.Cast[oobUDPConn](base); ok {
-			return &oobStealthPacketConn{
-				StealthPacketConn: s,
-				udp:               u,
-				bc:                ipv4.NewPacketConn(u),
-			}
-		}
+	u, ok := common.Cast[batchUDPConn](base)
+	if !ok {
+		return s
 	}
-	return s
+	if rawConn, err := u.SyscallConn(); err == nil {
+		_ = rawConn.Control(func(fd uintptr) {
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_DO)
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, unix.IPV6_PMTUDISC_DO)
+		})
+	}
+	if os.Getenv("WHYNET_OOB") == "0" {
+		return s
+	}
+	var remoteAddr net.Addr
+	if rc, ok := u.(interface{ RemoteAddr() net.Addr }); ok {
+		remoteAddr = rc.RemoteAddr()
+	}
+	b := &batchStealthPacketConn{
+		StealthPacketConn: s,
+		bc:                ipv4.NewPacketConn(u),
+		remoteAddr:        remoteAddr,
+		msgs:              make([]ipv4.Message, stealthReadBatchSize),
+	}
+	for i := 0; i < stealthReadBatchSize; i++ {
+		b.msgs[i].Buffers = [][]byte{b.bufs[i][:]}
+	}
+	return b
 }
 
-func (o *oobStealthPacketConn) SyscallConn() (syscall.RawConn, error) {
-	return o.udp.SyscallConn()
-}
-
-func (o *oobStealthPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
-	if o.recoveredCount.Load() > 0 {
-		valid := 0
-		for valid < len(ms) {
-			rec, ok := o.popRecovered()
-			if !ok {
-				break
-			}
-			if len(ms[valid].Buffers) == 0 {
-				continue
-			}
-			n := copy(ms[valid].Buffers[0], rec.data)
-			ms[valid].N = n
-			ms[valid].NN = 0
-			ms[valid].Flags = 0
-			ms[valid].Addr = rec.addr
-			valid++
-		}
-		if valid > 0 {
-			return valid, nil
-		}
+func (b *batchStealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if rec, ok := b.popRecovered(); ok {
+		return copy(p, rec.data), rec.addr, nil
 	}
+	b.readMu.Lock()
+	defer b.readMu.Unlock()
 	for {
-		n, err := o.bc.ReadBatch(ms, flags)
-		if n == 0 || err != nil {
-			return n, err
-		}
-		valid := 0
-		for i := 0; i < n; i++ {
-			if len(ms[i].Buffers) == 0 {
+		for b.readPos < b.readCnt {
+			msg := &b.msgs[b.readPos]
+			b.readPos++
+			if msg.N <= 0 || msg.N > len(b.bufs[b.readPos-1]) {
 				continue
 			}
-			buf := ms[i].Buffers[0]
-			if ms[i].N <= 0 || ms[i].N > len(buf) {
-				continue
+			addr := msg.Addr
+			if addr == nil {
+				addr = b.remoteAddr
 			}
-			origLen, ok := o.decodePacketInPlace(buf[:ms[i].N])
+			raw := b.bufs[b.readPos-1][:msg.N]
+			origLen, ok := b.decodePacketInPlace(raw)
 			if !ok {
 				continue
 			}
-			out, emit := o.processDecodedPacket(buf[:origLen], ms[i].Addr, 0)
+			out, emit := b.processDecodedPacket(raw[:origLen], addr, 0)
 			if !emit {
 				continue
 			}
-			outLen := len(out)
-			if valid != i {
-				outLen = copy(ms[valid].Buffers[0], out)
-				copy(ms[valid].OOB[:ms[i].NN], ms[i].OOB[:ms[i].NN])
-				ms[valid].N = outLen
-				ms[valid].NN = ms[i].NN
-				ms[valid].Flags = ms[i].Flags
-				ms[valid].Addr = ms[i].Addr
-			} else {
-				if outLen > 0 && &out[0] != &buf[0] {
-					outLen = copy(buf, out)
-				}
-				ms[i].N = outLen
+			return copy(p, out), addr, nil
+		}
+		if rec, ok := b.popRecovered(); ok {
+			return copy(p, rec.data), rec.addr, nil
+		}
+		for i := 0; i < stealthReadBatchSize; i++ {
+			b.msgs[i].Buffers[0] = b.bufs[i][:]
+			b.msgs[i].N = 0
+			b.msgs[i].NN = 0
+			b.msgs[i].Flags = 0
+			b.msgs[i].Addr = nil
+		}
+		n, err := b.bc.ReadBatch(b.msgs, 0)
+		b.readPos = 0
+		b.readCnt = n
+		if n == 0 {
+			if err != nil {
+				return 0, nil, err
 			}
-			valid++
-		}
-		if valid > 0 {
-			return valid, nil
+			continue
 		}
 	}
-}
-
-func (o *oobStealthPacketConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr, error) {
-	if rec, ok := o.popRecovered(); ok {
-		ua, _ := rec.addr.(*net.UDPAddr)
-		return copy(b, rec.data), 0, 0, ua, nil
-	}
-	for {
-		n, oobn, flags, addr, err := o.udp.ReadMsgUDP(b, oob)
-		if err != nil {
-			return 0, 0, 0, addr, err
-		}
-		if origLen, ok := o.decodePacketInPlace(b[:n]); ok {
-			out, emit := o.processDecodedPacket(b[:origLen], addr, 0)
-			if !emit {
-				continue
-			}
-			outLen := len(out)
-			if outLen > 0 && &out[0] != &b[0] {
-				outLen = copy(b, out)
-			}
-			return outLen, oobn, flags, addr, nil
-		}
-	}
-}
-
-func (o *oobStealthPacketConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error) {
-	if len(b) == 0 {
-		return 0, 0, nil
-	}
-	var oobStack [128]byte
-	gsoSize, newOOB := rewriteGSOSegment(oob, oobStack[:], StealthUDPHeaderSize)
-	if o.shouldBypassGSO() {
-		if gsoSize > 0 {
-			segSize := int(gsoSize)
-			for off := 0; off < len(b); off += segSize {
-				end := off + segSize
-				if end > len(b) {
-					end = len(b)
-				}
-				if _, err := o.StealthPacketConn.WriteTo(b[off:end], addr); err != nil {
-					return 0, 0, err
-				}
-			}
-			return len(b), 0, nil
-		}
-		n, err := o.StealthPacketConn.WriteTo(b, addr)
-		return n, 0, err
-	}
-	if gsoSize > 0 {
-		segSize := int(gsoSize)
-		numSegs := (len(b) + segSize - 1) / segSize
-		totalNeed := len(b) + numSegs*StealthUDPHeaderSize
-		var gsoPtr *[]byte
-		var gsoBuf []byte
-		if totalNeed <= 65536 {
-			gsoPtr = gsoBufPool.Get().(*[]byte)
-			gsoBuf = *gsoPtr
-		} else {
-			gsoBuf = make([]byte, totalNeed)
-		}
-		wOff := 0
-		for off := 0; off < len(b); off += segSize {
-			end := off + segSize
-			if end > len(b) {
-				end = len(b)
-			}
-			wOff += o.encodePacket(gsoBuf[wOff:], b[off:end], false)
-		}
-		_, oobn, err := o.udp.WriteMsgUDP(gsoBuf[:wOff], newOOB, addr)
-		if gsoPtr != nil {
-			gsoBufPool.Put(gsoPtr)
-		}
-		if err != nil {
-			return 0, oobn, err
-		}
-		return len(b), oobn, nil
-	}
-
-	need := StealthUDPHeaderSize + len(b) + 64
-	var bufPtr *[]byte
-	var dst []byte
-	if need <= 2048 {
-		bufPtr = udpBufPool.Get().(*[]byte)
-		dst = *bufPtr
-	} else {
-		dst = make([]byte, need)
-	}
-	totalLen := o.encodePacket(dst, b, true)
-	_, oobn, err := o.udp.WriteMsgUDP(dst[:totalLen], newOOB, addr)
-	if bufPtr != nil {
-		udpBufPool.Put(bufPtr)
-	}
-	if err != nil {
-		return 0, oobn, err
-	}
-	return len(b), oobn, nil
 }
