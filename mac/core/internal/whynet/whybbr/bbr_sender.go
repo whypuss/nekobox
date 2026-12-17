@@ -121,7 +121,7 @@ var (
 		congestionWindowGainConstant:        1.35,
 		numStartupRtts:                      3,
 		drainToTarget:                       false,
-		detectOvershooting:                  true,
+		detectOvershooting:                  false,
 		bytesLostMultiplier:                 2,
 		enableOverestimateAvoidance:         true,
 		reduceExtraAckedOnBandwidthIncrease: true,
@@ -354,6 +354,81 @@ type bbrSender struct {
 	maxDatagramSize congestion.ByteCount
 	// Recorded on packet sent. equivalent |unacked_packets_->bytes_in_flight()|
 	bytesInFlight congestion.ByteCount
+
+	// --- WhyBBRv3.5 Extensions (ProfileWhyNet) ---
+	// 1. RFC 9406 HyStart++ Conservative Slow Start & Hard Policer Overrun Guard.
+	roundMinRtt            time.Duration
+	hystartQueueRounds     int
+	roundStartTime         monotime.Time
+	bytesAckedInRound      congestion.ByteCount
+	prevRoundDeliveredRate Bandwidth
+	policerLossRounds      int
+
+	// 2. Loss Fate Discrimination (distinguishes random channel loss from queue congestion).
+	fateDrainAcked  congestion.ByteCount
+	fateDrainLost   congestion.ByteCount
+	fateCruiseAcked congestion.ByteCount
+	fateCruiseLost  congestion.ByteCount
+	lossDrain       float64
+	lossCruise      float64
+	drainFateRuns   int
+	cruiseFateRuns  int
+	lossCongested   bool
+
+	// 3. RFC 9959 Careful Resume (1-RTT ramp-up using remembered path capacity).
+	crState          crPhaseState
+	crHint           ResumeHint
+	crJumpStart      monotime.Time
+	crJumpEnd        monotime.Time
+	crSentBytes      congestion.ByteCount
+	crAckedBytes     congestion.ByteCount
+	crLostBytes      congestion.ByteCount
+	crMaxRtt         time.Duration
+	crCeiling        Bandwidth
+	hintCallback     func(ResumeHint)
+	lastHintSaveTime monotime.Time
+}
+
+type crPhaseState uint8
+
+const (
+	crOff crPhaseState = iota
+	crRecon
+	crUnvalidated
+	crValidating
+	crDone
+)
+
+// SetResumeHint arms RFC 9959 Careful Resume using a remembered path hint.
+func (b *bbrSender) SetResumeHint(hint ResumeHint) {
+	if b.profile.name != "whynet" || hint.Bandwidth <= 0 || hint.MinRtt <= 0 {
+		return
+	}
+	b.crHint = hint
+	b.crState = crRecon
+}
+
+// SetHintCallback registers a throttled callback invoked in steady state to persist fresh path hints.
+func (b *bbrSender) SetHintCallback(fn func(ResumeHint)) {
+	b.hintCallback = fn
+}
+
+// SnapshotHint returns the current steady-state bandwidth/RTT/random-loss estimate if mature.
+func (b *bbrSender) SnapshotHint() (ResumeHint, bool) {
+	bw := b.bandwidthEstimate()
+	if !b.isAtFullBandwidth || bw <= 0 || b.minRtt <= 0 {
+		return ResumeHint{}, false
+	}
+	rl := 0.0
+	if !b.lossCongested && b.drainFateRuns > 0 {
+		rl = b.lossDrain
+	}
+	return ResumeHint{
+		Bandwidth:  bw,
+		MinRtt:     b.minRtt,
+		RandomLoss: rl,
+		UpdatedAt:  time.Now(),
+	}, true
 }
 
 var _ congestion.CongestionControlEx = &bbrSender{}
@@ -487,11 +562,36 @@ func (b *bbrSender) OnPacketSent(
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight
 
+	if b.roundStartTime == 0 {
+		b.roundStartTime = sentTime
+	}
+
 	if bytesInFlight == 0 && b.sampler.IsAppLimited() {
 		b.exitingQuiescence = true
 	}
 
-	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
+	phase := b.currentSendPhase()
+	if phase == sendPhaseCR && isRetransmittable {
+		b.crSentBytes += bytes
+	}
+
+	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable, phase)
+}
+
+func (b *bbrSender) currentSendPhase() uint8 {
+	if b.profile.name != "whynet" {
+		return sendPhaseUncounted
+	}
+	if b.crState == crUnvalidated {
+		return sendPhaseCR
+	}
+	if b.sampler.IsAppLimited() || b.mode == bbrModeDrain || (b.mode == bbrModeProbeBw && b.pacingGain < 1.0) {
+		return sendPhaseDrain
+	}
+	if b.mode == bbrModeProbeBw && b.pacingGain == 1.0 {
+		return sendPhaseCruise
+	}
+	return sendPhaseUncounted
 }
 
 // CanSend implements the SendAlgorithm interface.
@@ -613,8 +713,12 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 
 	if sample.sampleRtt != infRTT {
 		minRttExpired = b.maybeUpdateMinRtt(eventTime, sample.sampleRtt)
+		if b.roundMinRtt == 0 || sample.sampleRtt < b.roundMinRtt {
+			b.roundMinRtt = sample.sampleRtt
+		}
 	}
 	bytesLost = b.sampler.TotalBytesLost() - totalBytesLostBefore
+	bytesAcked := b.sampler.TotalBytesAcked() - totalBytesAckedBefore
 
 	excessAcked = sample.extraAcked
 	lastPacketSendState = sample.lastPacketSendState
@@ -622,6 +726,12 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	if len(lostPackets) != 0 {
 		b.numLossEventsInRound++
 		b.bytesLostInRound += bytesLost
+	}
+	b.bytesAckedInRound += bytesAcked
+
+	if b.profile.name == "whynet" {
+		b.updateLossFate(sample)
+		b.advanceCarefulResume(eventTime, sample)
 	}
 
 	// Handle logic specific to PROBE_BW mode.
@@ -631,7 +741,12 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 
 	// Handle logic specific to STARTUP and DRAIN modes.
 	if isRoundStart && !b.isAtFullBandwidth {
-		b.checkIfFullBandwidthReached(&lastPacketSendState)
+		if b.profile.name == "whynet" {
+			b.checkStartupHyStartAndPolicer(eventTime)
+		}
+		if !b.isAtFullBandwidth {
+			b.checkIfFullBandwidthReached(&lastPacketSendState)
+		}
 	}
 
 	b.maybeExitStartupOrDrain(eventTime)
@@ -639,18 +754,27 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	// Handle logic specific to PROBE_RTT.
 	b.maybeEnterOrExitProbeRtt(eventTime, isRoundStart, minRttExpired)
 
-	// Calculate number of packets acked and lost.
-	bytesAcked := b.sampler.TotalBytesAcked() - totalBytesAckedBefore
-
 	// After the model is updated, recalculate the pacing rate and congestion
 	// window.
 	b.calculatePacingRate(bytesLost)
 	b.calculateCongestionWindow(bytesAcked, excessAcked)
 	b.calculateRecoveryWindow(bytesAcked, bytesLost)
 
+	if b.profile.name == "whynet" && b.hintCallback != nil && b.isAtFullBandwidth {
+		if b.lastHintSaveTime == 0 || eventTime.Sub(b.lastHintSaveTime) >= 3*time.Second {
+			if h, ok := b.SnapshotHint(); ok {
+				b.lastHintSaveTime = eventTime
+				b.hintCallback(h)
+			}
+		}
+	}
+
 	if isRoundStart {
 		b.numLossEventsInRound = 0
 		b.bytesLostInRound = 0
+		b.bytesAckedInRound = 0
+		b.roundMinRtt = 0
+		b.roundStartTime = eventTime
 	}
 }
 
@@ -815,7 +939,11 @@ func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight conges
 // Tracks for how many round-trips the bandwidth has not increased
 // significantly.
 func (b *bbrSender) checkIfFullBandwidthReached(lastPacketSendState *sendTimeState) {
-	if b.lastSampleIsAppLimited {
+	if b.lastSampleIsAppLimited || b.crState == crUnvalidated || b.crState == crValidating {
+		return
+	}
+	if b.crCeiling > 0 && b.bandwidthEstimate() >= b.crCeiling {
+		b.isAtFullBandwidth = true
 		return
 	}
 
@@ -908,11 +1036,23 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket congestion.PacketNumber,
 
 	switch b.recoveryState {
 	case bbrRecoveryStateNotInRecovery:
-		// Ignore tiny isolated 1-2 packet random 5G micro-drops so steady-state speed
-		// stays flat, while still reacting immediately to real queue-overflow bursts (>=3 MSS)!
+		// Ignore tiny isolated 1-2 packet random 5G micro-drops (and non-congestion random
+		// channel loss verified by Loss Fate Discrimination) so steady-state speed stays flat,
+		// while still reacting immediately to real queue-overflow bursts!
 		enterLoss := hasLosses
 		if enterLoss && b.profile.name == "whynet" {
-			if b.bytesLostInRound+eventBytesLost <= 2*b.maxDatagramSize {
+			allowLost := 2 * b.maxDatagramSize
+			if !b.lossCongested && b.drainFateRuns > 0 && b.lossDrain >= 0.02 {
+				capLoss := b.lossDrain * 1.5
+				if capLoss > 0.25 {
+					capLoss = 0.25
+				}
+				randomAllow := congestion.ByteCount(float64(b.bytesInFlight+b.bytesAckedInRound) * capLoss)
+				if randomAllow > allowLost {
+					allowLost = randomAllow
+				}
+			}
+			if b.bytesLostInRound+eventBytesLost <= allowLost {
 				enterLoss = false
 			}
 		}
@@ -946,9 +1086,20 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
 
 	targetRate := Bandwidth(b.pacingGain * float64(b.bandwidthEstimate()))
 	if b.isAtFullBandwidth {
-		if b.mode == bbrModeProbeBw && b.pacingGain == 1.0 && b.profile.cruiseMargin > 0 {
-			targetRate = Bandwidth(b.profile.cruiseMargin * float64(targetRate))
+		if b.mode == bbrModeProbeBw && b.pacingGain == 1.0 {
+			if b.profile.cruiseMargin > 0 {
+				targetRate = Bandwidth(b.profile.cruiseMargin * float64(targetRate))
+			}
+			// Compensate verified non-congestion random loss ONLY during flat 1.0x Cruise
+			// (never inflating 1.15x ProbeUP or 0.90x Drain).
+			if comp := b.lossCompensationFactor(); comp > 1.0 {
+				targetRate = Bandwidth(comp * float64(targetRate))
+			}
 		}
+		b.pacingRate = targetRate
+		return
+	}
+	if b.crState == crUnvalidated || b.crState == crValidating {
 		b.pacingRate = targetRate
 		return
 	}
@@ -989,6 +1140,9 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
 
 	targetWindow := b.getTargetCongestionWindow(b.congestionWindowGain)
 	if b.isAtFullBandwidth {
+		if comp := b.lossCompensationFactor(); comp > 1.0 {
+			targetWindow = congestion.ByteCount(comp * float64(targetWindow))
+		}
 		// Add the max recently measured ack aggregation to CWND (optionally capped to prevent shallow-queue overflow).
 		ackH := b.sampler.MaxAckHeight()
 		if b.profile.maxAckHeightBdpCap > 0 {
@@ -1059,9 +1213,19 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
 	}
 
 	inflightAtSend := lastPacketSendState.bytesInFlight
+	lossThresh := quicBbr2DefaultLossThreshold
+	if b.profile.name == "whynet" {
+		lossThresh = 0.06
+		if rl := b.lossDrain * 2.0; rl > lossThresh {
+			lossThresh = rl
+		}
+		if hl := b.crHint.RandomLoss * 2.0; hl > lossThresh {
+			lossThresh = hl
+		}
+	}
 
 	if inflightAtSend > 0 && b.bytesLostInRound > 0 {
-		if b.bytesLostInRound > congestion.ByteCount(float64(inflightAtSend)*quicBbr2DefaultLossThreshold) {
+		if b.bytesLostInRound > congestion.ByteCount(float64(inflightAtSend)*lossThresh) {
 			return true
 		}
 		return false
@@ -1089,4 +1253,220 @@ func (b *bbrSender) OnAppLimited(bytesInFlight congestion.ByteCount) {
 		return
 	}
 	b.sampler.OnAppLimited()
+}
+
+// --- WhyBBRv3.5 Clean-Room Congestion Intelligence ---
+
+// updateLossFate separates rate-independent channel loss (observed during DRAIN,
+// app-limited intervals, or ProbeBW < 1.0x drain phases) from rate-dependent queue
+// overflow (observed during ProbeBW 1.0x cruise).
+func (b *bbrSender) updateLossFate(sample congestionEventSample) {
+	const minFateBucket = congestion.ByteCount(64 << 10)
+
+	b.fateDrainAcked += sample.phaseAcked[sendPhaseDrain]
+	b.fateDrainLost += sample.phaseLost[sendPhaseDrain]
+	if total := b.fateDrainAcked + b.fateDrainLost; total >= minFateBucket {
+		ld := float64(b.fateDrainLost) / float64(total)
+		if b.drainFateRuns == 0 {
+			b.lossDrain = ld
+		} else {
+			b.lossDrain += 0.25 * (ld - b.lossDrain)
+		}
+		b.drainFateRuns++
+		b.fateDrainAcked = 0
+		b.fateDrainLost = 0
+	}
+
+	b.fateCruiseAcked += sample.phaseAcked[sendPhaseCruise]
+	b.fateCruiseLost += sample.phaseLost[sendPhaseCruise]
+	if total := b.fateCruiseAcked + b.fateCruiseLost; total >= minFateBucket {
+		lu := float64(b.fateCruiseLost) / float64(total)
+		if b.cruiseFateRuns == 0 {
+			b.lossCruise = lu
+		} else {
+			b.lossCruise += 0.25 * (lu - b.lossCruise)
+		}
+		b.cruiseFateRuns++
+		b.fateCruiseAcked = 0
+		b.fateCruiseLost = 0
+	}
+
+	margin := b.lossDrain * 0.25
+	if margin < 0.015 {
+		margin = 0.015
+	}
+	b.lossCongested = b.cruiseFateRuns > 0 && b.drainFateRuns > 0 && b.lossCruise > b.lossDrain+margin
+}
+
+// lossCompensationFactor returns 1/(1-p) when verified random non-congestion loss >= 2%,
+// capped at p <= 0.25 (max 1.333x), and returns 1.0 on clean or congested links.
+func (b *bbrSender) lossCompensationFactor() float64 {
+	if b.profile.name != "whynet" || b.drainFateRuns < 1 || b.lossCongested || b.lossDrain < 0.02 {
+		return 1.0
+	}
+	p := b.lossDrain
+	if p > 0.25 {
+		p = 0.25
+	}
+	return 1.0 / (1.0 - p)
+}
+
+// checkStartupHyStartAndPolicer implements RFC 9406 Conservative Slow Start (CSS) on
+// persistent RTT inflation and a zero-queue hard policer overrun exit guard.
+func (b *bbrSender) checkStartupHyStartAndPolicer(eventTime monotime.Time) {
+	if b.mode != bbrModeStartup || b.isAtFullBandwidth || b.crState == crUnvalidated || b.crState == crValidating {
+		return
+	}
+
+	// 1. RFC 9406 HyStart++ Conservative Slow Start:
+	if b.hasNoAppLimitedSample && b.minRtt > 0 && b.roundMinRtt > 0 {
+		limit := time.Duration(float64(b.minRtt)*1.35) + 8*time.Millisecond
+		if b.roundMinRtt > limit {
+			b.hystartQueueRounds++
+			if b.hystartQueueRounds >= 3 {
+				b.isAtFullBandwidth = true
+				return
+			}
+			b.pacingGain = 1.0 + (b.highGain-1.0)*0.25
+		} else {
+			b.hystartQueueRounds = 0
+			b.pacingGain = b.highGain
+		}
+	}
+
+	// 2. Hard Token-Bucket Policer Overrun Guard:
+	// If two consecutive >=32-packet Startup rounds lose >50% while delivery plateaus,
+	// we hit a zero-queue rate policer whose initial burst inflated maxBandwidth.
+	var roundRate Bandwidth
+	if b.roundStartTime != 0 && eventTime.After(b.roundStartTime) && b.bytesAckedInRound > 0 {
+		roundRate = BandwidthFromDelta(b.bytesAckedInRound, eventTime.Sub(b.roundStartTime))
+	}
+	if b.bytesAckedInRound+b.bytesLostInRound >= 32*b.maxDatagramSize && b.bytesLostInRound > b.bytesAckedInRound {
+		b.policerLossRounds++
+		if b.policerLossRounds >= 2 && roundRate > 0 && b.prevRoundDeliveredRate > 0 {
+			hi := Max(roundRate, b.prevRoundDeliveredRate)
+			lo := Min(roundRate, b.prevRoundDeliveredRate)
+			if float64(lo) >= 0.60*float64(hi) {
+				if hi < b.bandwidthEstimate() {
+					b.maxBandwidth.Reset(hi, b.roundTripCount)
+				}
+				b.isAtFullBandwidth = true
+			}
+		}
+	} else {
+		b.policerLossRounds = 0
+	}
+	if roundRate > 0 {
+		b.prevRoundDeliveredRate = roundRate
+	}
+}
+
+// advanceCarefulResume drives the RFC 9959 Careful Resume state machine.
+func (b *bbrSender) advanceCarefulResume(eventTime monotime.Time, sample congestionEventSample) {
+	switch b.crState {
+	case crRecon:
+		if b.mode != bbrModeStartup || b.isAtFullBandwidth || b.minRtt == 0 {
+			return
+		}
+		if b.sampler.IsAppLimited() || b.bytesInFlight < b.initialCongestionWindow/2 {
+			return
+		}
+		if b.minRtt < b.crHint.MinRtt/2 || b.minRtt > b.crHint.MinRtt*2 {
+			b.crState = crDone
+			return
+		}
+		jumpBw := Bandwidth(float64(b.crHint.Bandwidth) * 0.5)
+		if jumpBw <= b.bandwidthEstimate() {
+			b.crState = crDone
+			return
+		}
+		// RFC 9959 §4.2: jump BOTH pacing rate and CWND to half the remembered BDP
+		// so the unvalidated flight actually probes at 0.5x remembered rate immediately!
+		b.maxBandwidth.Update(jumpBw, b.roundTripCount)
+		jumpCwnd := bdpFromRttAndBandwidth(b.minRtt, jumpBw)
+		jumpCwnd = Max(jumpCwnd, b.initialCongestionWindow)
+		jumpCwnd = Min(jumpCwnd, b.maxCongestionWindow)
+		if jumpCwnd > b.congestionWindow {
+			b.congestionWindow = jumpCwnd
+		}
+		if b.crHint.RandomLoss >= 0.02 && b.drainFateRuns == 0 {
+			rl := b.crHint.RandomLoss
+			if rl > 0.25 {
+				rl = 0.25
+			}
+			b.lossDrain = rl
+			b.drainFateRuns = 1
+		}
+		b.pacingGain = 1.0
+		b.congestionWindowGain = 1.25
+		b.crJumpStart = eventTime
+		b.crJumpEnd = eventTime.Add(b.minRtt)
+		b.crSentBytes = 0
+		b.crAckedBytes = 0
+		b.crLostBytes = 0
+		b.crMaxRtt = 0
+		b.crState = crUnvalidated
+
+	case crUnvalidated:
+		b.crAckedBytes += sample.phaseAcked[sendPhaseCR]
+		b.crLostBytes += sample.phaseLost[sendPhaseCR]
+		if sample.crMaxRtt > b.crMaxRtt {
+			b.crMaxRtt = sample.crMaxRtt
+		}
+		if !eventTime.Before(b.crJumpEnd) {
+			b.crState = crValidating
+		}
+
+	case crValidating:
+		b.crAckedBytes += sample.phaseAcked[sendPhaseCR]
+		b.crLostBytes += sample.phaseLost[sendPhaseCR]
+		if sample.crMaxRtt > b.crMaxRtt {
+			b.crMaxRtt = sample.crMaxRtt
+		}
+		resolved := b.crAckedBytes + b.crLostBytes
+		timedOut := b.minRtt > 0 && eventTime.After(b.crJumpEnd.Add(2*b.minRtt))
+		if resolved < b.crSentBytes && !timedOut {
+			return
+		}
+		lossRate := 0.0
+		if resolved > 0 {
+			lossRate = float64(b.crLostBytes) / float64(resolved)
+		}
+		usual := b.crHint.RandomLoss
+		if usual < 0.02 {
+			usual = 0.02
+		}
+		excessMargin := usual * 0.5
+		if excessMargin < 0.05 {
+			excessMargin = 0.05
+		}
+		excessLoss := lossRate > usual+excessMargin
+		queueSpike := b.minRtt > 0 && b.crMaxRtt > time.Duration(float64(b.minRtt)*1.5)+15*time.Millisecond
+		if excessLoss || queueSpike {
+			elapsed := eventTime.Sub(b.crJumpStart)
+			if elapsed < b.minRtt {
+				elapsed = b.minRtt
+			}
+			retreatBw := Bandwidth(0.5 * float64(BandwidthFromDelta(b.crAckedBytes, elapsed)))
+			if retreatBw > 0 {
+				b.maxBandwidth.Reset(retreatBw, b.roundTripCount)
+				retreatCwnd := Max(b.minCongestionWindow, bdpFromRttAndBandwidth(b.minRtt, retreatBw))
+				if retreatCwnd < b.congestionWindow {
+					b.congestionWindow = retreatCwnd
+				}
+			} else {
+				b.maxBandwidth.Clear()
+				b.congestionWindow = b.initialCongestionWindow
+			}
+			b.crCeiling = 0
+		} else {
+			b.crCeiling = Bandwidth(0.90 * float64(b.crHint.Bandwidth))
+		}
+		b.roundsWithoutBandwidthGain = 0
+		b.bandwidthAtLastRound = 0
+		b.hystartQueueRounds = 0
+		b.policerLossRounds = 0
+		b.enterStartupMode(eventTime)
+		b.crState = crDone
+	}
 }

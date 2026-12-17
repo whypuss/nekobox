@@ -818,8 +818,17 @@ func applyWhyUDPCongestion(qconn *quic.Conn, mbps uint32) {
 		qconn.SetCongestionControl(bbr2.NewBbrSenderWithProfile(initMSS, profile))
 		return
 	}
-	// Default: WhyBBRv3 (QUICHE sampler + 16-RTT 1.15x/0.90x flat cruise + 0.5x BDP ProbeRTT + wireless micro-loss immunity).
-	qconn.SetCongestionControl(whybbr.NewBbrSenderWithProfile(initMSS, whybbr.ProfileWhyNet))
+	// Default: WhyBBRv3.5 (QUICHE sampler + 16-RTT flat cruise + 0.5x BDP ProbeRTT + HyStart++/Policer + Loss Fate + RFC 9959 Careful Resume).
+	sender := whybbr.NewBbrSenderWithProfile(initMSS, whybbr.ProfileWhyNet)
+	if cacheKey := whybbr.KeyFromAddr(qconn.RemoteAddr()); cacheKey != "" {
+		if hint, ok := whybbr.DefaultPathCache.Lookup(cacheKey); ok {
+			sender.SetResumeHint(hint)
+		}
+		sender.SetHintCallback(func(h whybbr.ResumeHint) {
+			whybbr.DefaultPathCache.Store(cacheKey, h)
+		})
+	}
+	qconn.SetCongestionControl(sender)
 }
 
 func (c *hybridClient) dialUDP(ctx context.Context) error {

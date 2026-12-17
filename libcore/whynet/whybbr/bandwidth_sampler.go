@@ -15,6 +15,13 @@ const (
 
 type roundTripCount uint64
 
+const (
+	sendPhaseDrain     uint8 = 0
+	sendPhaseCruise    uint8 = 1
+	sendPhaseUncounted uint8 = 2
+	sendPhaseCR        uint8 = 3
+)
+
 // SendTimeState is a subset of ConnectionStateOnSentPacket which is returned
 // to the caller when the packet is acked or lost.
 type sendTimeState struct {
@@ -24,6 +31,8 @@ type sendTimeState struct {
 	// App limited bandwidth sample might be artificially low because the sender
 	// did not have enough data to send in order to saturate the link.
 	isAppLimited bool
+	// Send phase bucket captured when the packet was sent.
+	sendPhase uint8
 	// Total number of sent bytes at the time the packet was sent.
 	// Includes the packet itself.
 	totalBytesSent congestion.ByteCount
@@ -40,6 +49,7 @@ type sendTimeState struct {
 
 func newSendTimeState(
 	isAppLimited bool,
+	sendPhase uint8,
 	totalBytesSent congestion.ByteCount,
 	totalBytesAcked congestion.ByteCount,
 	totalBytesLost congestion.ByteCount,
@@ -48,6 +58,7 @@ func newSendTimeState(
 	return &sendTimeState{
 		isValid:         true,
 		isAppLimited:    isAppLimited,
+		sendPhase:       sendPhase,
 		totalBytesSent:  totalBytesSent,
 		totalBytesAcked: totalBytesAcked,
 		totalBytesLost:  totalBytesLost,
@@ -308,6 +319,7 @@ func newConnectionStateOnSentPacket(
 	sentTime time.Time,
 	size congestion.ByteCount,
 	bytesInFlight congestion.ByteCount,
+	sendPhase uint8,
 	sampler *bandwidthSampler,
 ) *connectionStateOnSentPacket {
 	return &connectionStateOnSentPacket{
@@ -318,6 +330,7 @@ func newConnectionStateOnSentPacket(
 		lastAckedPacketAckTime:          sampler.lastAckedPacketAckTime,
 		sendTimeState: *newSendTimeState(
 			sampler.isAppLimited,
+			sendPhase,
 			sampler.totalBytesSent,
 			sampler.totalBytesAcked,
 			sampler.totalBytesLost,
@@ -429,6 +442,9 @@ type congestionEventSample struct {
 	// expected from the flow's bandwidth. Larger value means more ack
 	// aggregation.
 	extraAcked congestion.ByteCount
+	phaseAcked [4]congestion.ByteCount
+	phaseLost  [4]congestion.ByteCount
+	crMaxRtt   time.Duration
 }
 
 func newCongestionEventSample() *congestionEventSample {
@@ -556,6 +572,7 @@ func (b *bandwidthSampler) OnPacketSent(
 	bytes congestion.ByteCount,
 	bytesInFlight congestion.ByteCount,
 	isRetransmittable bool,
+	sendPhase uint8,
 ) {
 	b.lastSentPacket = packetNumber
 
@@ -590,6 +607,7 @@ func (b *bandwidthSampler) OnPacketSent(
 		sentTime,
 		bytes,
 		bytesInFlight+bytes,
+		sendPhase,
 		b,
 	))
 }
@@ -610,6 +628,9 @@ func (b *bandwidthSampler) OnCongestionEvent(
 		sendState := b.OnPacketLost(p.PacketNumber, p.BytesLost)
 		if sendState.isValid {
 			lastLostPacketSendState = sendState
+			if sendState.sendPhase < 4 {
+				eventSample.phaseLost[sendState.sendPhase] += p.BytesLost
+			}
 		}
 	}
 
@@ -629,6 +650,12 @@ func (b *bandwidthSampler) OnCongestionEvent(
 		}
 
 		lastAckedPacketSendState = sample.stateAtSend
+		if sample.stateAtSend.sendPhase < 4 {
+			eventSample.phaseAcked[sample.stateAtSend.sendPhase] += p.BytesAcked
+			if sample.stateAtSend.sendPhase == sendPhaseCR && sample.rtt > eventSample.crMaxRtt {
+				eventSample.crMaxRtt = sample.rtt
+			}
+		}
 
 		if sample.rtt != 0 {
 			eventSample.sampleRtt = Min(eventSample.sampleRtt, sample.rtt)
