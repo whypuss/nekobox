@@ -68,6 +68,7 @@ const (
 	FlagEOF         byte = 0x04
 	FlagPadded      byte = 0x08
 	FlagDatagramFEC byte = 0x10
+	FlagPacketFEC   byte = 0x20
 )
 
 const (

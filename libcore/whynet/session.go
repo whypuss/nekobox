@@ -875,9 +875,15 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 			numPaths = 2
 		}
 	}
-	basePktConn, stealthPktConn, remoteAddr, _, err := SelectBestECMPUDP(ctx, numPaths, c.token, openUDP)
+	basePktConn, stealthPktConn, remoteAddr, ecmpRTT, err := SelectBestECMPUDP(ctx, numPaths, c.token, openUDP)
 	if err != nil {
 		return err
+	}
+	// Apply any cached safe outer wire ceiling (0ms blackhole bypass on reconnect).
+	cachedSafeWire, hasCachedWire := DefaultMTUPathCache.Lookup(remoteAddr.String())
+	if hasCachedWire && cachedSafeWire > 0 {
+		SetStealthMaxSafeWire(stealthPktConn, cachedSafeWire)
+		SendMTUHint(stealthPktConn, remoteAddr, cachedSafeWire)
 	}
 	// Expand Android kernel UDP SO_RCVBUF/SO_SNDBUF via common.Cast unwrap so high-BDP
 	// download bursts do not overflow Android's tiny default 208KB UDP socket buffer!
@@ -908,15 +914,33 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 		MaxConnectionReceiveWindow:     uint64(whynetQUICConnWindow() * 4),
 		EnableDatagrams:                true,
 	}
-	qconn, err := quic.Dial(ctx, stealthPktConn, remoteAddr, tlsConf, qcfg)
+	dialCtx := ctx
+	var cancelFirst context.CancelFunc
+	if ecmpRTT > 0 && !hasCachedWire {
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) >= 5*time.Second {
+			dialCtx, cancelFirst = context.WithTimeout(ctx, 4*time.Second)
+		}
+	}
+	qconn, err := quic.Dial(dialCtx, stealthPktConn, remoteAddr, tlsConf, qcfg)
+	if cancelFirst != nil {
+		cancelFirst()
+	}
+	if err != nil && ecmpRTT > 0 && ctx.Err() == nil {
+		if safeWire, ok := ProbeSafeWireSize(ctx, stealthPktConn, remoteAddr, DialBlackholeSizeSteps, ecmpRTT, true); ok && safeWire < MaxStealthUDPPacketSize {
+			DefaultMTUPathCache.Store(remoteAddr.String(), safeWire)
+			SetStealthMaxSafeWire(stealthPktConn, safeWire)
+			SendMTUHint(stealthPktConn, remoteAddr, safeWire)
+			qconn, err = quic.Dial(ctx, stealthPktConn, remoteAddr, tlsConf, qcfg)
+		}
+	}
 	if err != nil {
-		_ = basePktConn.Close()
+		_ = stealthPktConn.Close()
 		return err
 	}
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
-		_ = basePktConn.Close()
+		_ = stealthPktConn.Close()
 		return err
 	}
 	bucket := CurrentAuthBucket(time.Now())
@@ -934,24 +958,28 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 	if err := WriteFrame(stream, &Frame{
 		Version: Version2,
 		Type:    TypeHello,
-		Flags:   FlagPadded | FlagDatagramFEC,
+		Flags:   FlagPadded | FlagDatagramFEC | FlagPacketFEC,
 		Payload: WrapPaddedPayload(EncodeHello(hello), helloPad),
 	}); err != nil {
 		_ = qconn.CloseWithError(0, "")
-		_ = basePktConn.Close()
+		_ = stealthPktConn.Close()
 		return err
 	}
 	ack, err := ReadFrame(stream)
 	_ = stream.SetDeadline(time.Time{})
 	if err != nil || ack.Type != TypeHelloAck {
 		_ = qconn.CloseWithError(0, "")
-		_ = basePktConn.Close()
+		_ = stealthPktConn.Close()
 		return errors.New("whynet quic auth rejected")
 	}
-	l := newLane(laneUDP, stream, qconn, basePktConn)
+	l := newLane(laneUDP, stream, qconn, stealthPktConn)
+	_ = basePktConn // closed transitively by stealthPktConn.Close()
 	l.stealthPC = stealthPktConn
 	if ack.Flags&FlagDatagramFEC != 0 && l.fecEnc != nil {
 		l.fecEnc.SetEnabled(true)
+	}
+	if ack.Flags&FlagPacketFEC != 0 {
+		SetStealthPacketFEC(stealthPktConn, true)
 	}
 	applyWhyUDPCongestion(qconn, c.upMbps, l.setLossRate)
 	if isPrimary {

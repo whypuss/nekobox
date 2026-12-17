@@ -44,6 +44,27 @@ func (o *oobStealthPacketConn) SyscallConn() (syscall.RawConn, error) {
 }
 
 func (o *oobStealthPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
+	if o.recoveredCount.Load() > 0 {
+		valid := 0
+		for valid < len(ms) {
+			rec, ok := o.popRecovered()
+			if !ok {
+				break
+			}
+			if len(ms[valid].Buffers) == 0 {
+				continue
+			}
+			n := copy(ms[valid].Buffers[0], rec.data)
+			ms[valid].N = n
+			ms[valid].NN = 0
+			ms[valid].Flags = 0
+			ms[valid].Addr = rec.addr
+			valid++
+		}
+		if valid > 0 {
+			return valid, nil
+		}
+	}
 	for {
 		n, err := o.bc.ReadBatch(ms, flags)
 		if n == 0 || err != nil {
@@ -62,14 +83,23 @@ func (o *oobStealthPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, err
 			if !ok {
 				continue
 			}
-			ms[i].N = origLen
+			out, emit := o.processDecodedPacket(buf[:origLen], ms[i].Addr, 0)
+			if !emit {
+				continue
+			}
+			outLen := len(out)
 			if valid != i {
-				copy(ms[valid].Buffers[0][:origLen], buf[:origLen])
+				outLen = copy(ms[valid].Buffers[0], out)
 				copy(ms[valid].OOB[:ms[i].NN], ms[i].OOB[:ms[i].NN])
-				ms[valid].N = origLen
+				ms[valid].N = outLen
 				ms[valid].NN = ms[i].NN
 				ms[valid].Flags = ms[i].Flags
 				ms[valid].Addr = ms[i].Addr
+			} else {
+				if outLen > 0 && &out[0] != &buf[0] {
+					outLen = copy(buf, out)
+				}
+				ms[i].N = outLen
 			}
 			valid++
 		}
@@ -80,13 +110,25 @@ func (o *oobStealthPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, err
 }
 
 func (o *oobStealthPacketConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr, error) {
+	if rec, ok := o.popRecovered(); ok {
+		ua, _ := rec.addr.(*net.UDPAddr)
+		return copy(b, rec.data), 0, 0, ua, nil
+	}
 	for {
 		n, oobn, flags, addr, err := o.udp.ReadMsgUDP(b, oob)
 		if err != nil {
 			return 0, 0, 0, addr, err
 		}
 		if origLen, ok := o.decodePacketInPlace(b[:n]); ok {
-			return origLen, oobn, flags, addr, nil
+			out, emit := o.processDecodedPacket(b[:origLen], addr, 0)
+			if !emit {
+				continue
+			}
+			outLen := len(out)
+			if outLen > 0 && &out[0] != &b[0] {
+				outLen = copy(b, out)
+			}
+			return outLen, oobn, flags, addr, nil
 		}
 	}
 }
@@ -97,6 +139,23 @@ func (o *oobStealthPacketConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (in
 	}
 	var oobStack [128]byte
 	gsoSize, newOOB := rewriteGSOSegment(oob, oobStack[:], StealthUDPHeaderSize)
+	if o.shouldBypassGSO() {
+		if gsoSize > 0 {
+			segSize := int(gsoSize)
+			for off := 0; off < len(b); off += segSize {
+				end := off + segSize
+				if end > len(b) {
+					end = len(b)
+				}
+				if _, err := o.StealthPacketConn.WriteTo(b[off:end], addr); err != nil {
+					return 0, 0, err
+				}
+			}
+			return len(b), 0, nil
+		}
+		n, err := o.StealthPacketConn.WriteTo(b, addr)
+		return n, 0, err
+	}
 	if gsoSize > 0 {
 		segSize := int(gsoSize)
 		numSegs := (len(b) + segSize - 1) / segSize
