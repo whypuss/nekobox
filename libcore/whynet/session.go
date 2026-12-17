@@ -41,12 +41,15 @@ const (
 )
 
 type lane struct {
-	kind     laneKind
-	rwc      io.ReadWriteCloser
-	bw       *bufio.Writer
-	quicConn quic.Connection
-	pktConn  net.PacketConn
-	writeMu  sync.Mutex
+	kind      laneKind
+	rwc       io.ReadWriteCloser
+	bw        *bufio.Writer
+	quicConn  quic.Connection
+	pktConn   net.PacketConn
+	stealthPC net.PacketConn
+	fecEnc    *DatagramFECEncoder
+	fecDec    *DatagramFECDecoder
+	writeMu   sync.Mutex
 
 	healthy        atomic.Bool
 	closed         atomic.Bool
@@ -65,6 +68,15 @@ func newLane(kind laneKind, rwc io.ReadWriteCloser, qconn quic.Connection, pconn
 	l := &lane{kind: kind, rwc: rwc, quicConn: qconn, pktConn: pconn}
 	if kind == laneTLS {
 		l.bw = bufio.NewWriterSize(rwc, 128*1024)
+	}
+	if kind == laneUDP && qconn != nil {
+		l.fecEnc = NewDatagramFECEncoder(func(b []byte) error {
+			if !l.isHealthy() || l.quicConn == nil {
+				return io.ErrClosedPipe
+			}
+			return l.quicConn.SendDatagram(b)
+		})
+		l.fecDec = NewDatagramFECDecoder()
 	}
 	l.healthy.Store(true)
 	now := time.Now().UnixNano()
@@ -111,11 +123,26 @@ func (l *lane) dataIdleDuration() time.Duration {
 
 func (l *lane) isHealthy() bool { return l != nil && l.healthy.Load() && !l.closed.Load() }
 
+func (l *lane) setLossRate(loss float64) {
+	if l == nil {
+		return
+	}
+	if l.fecEnc != nil {
+		l.fecEnc.SetLossRate(loss)
+	}
+	if l.stealthPC != nil {
+		SetStealthLossRate(l.stealthPC, loss)
+	}
+}
+
 func (l *lane) close() error {
 	if l == nil || !l.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	l.healthy.Store(false)
+	if l.fecEnc != nil {
+		l.fecEnc.Close()
+	}
 	err := l.rwc.Close()
 	if l.quicConn != nil {
 		_ = l.quicConn.CloseWithError(0, "lane closed")
@@ -784,14 +811,14 @@ func (c *hybridClient) dialTLS(ctx context.Context) error {
 	return nil
 }
 
-func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
+func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32, onLoss func(float64)) {
 	if qconn == nil {
 		return
 	}
 	const initMSS = congestion.ByteCount(1320)
 	// Brutal ignores packet loss entirely and blasts at the configured rate. On a
 	// small NAT VPS that means conntrack/softirq saturation and a frozen box, so
-	// it is opt-in only (WHYNET_CC=brutal). Default is WhyBBRv3, which fills fast
+	// it is opt-in only (WHYNET_CC=brutal). Default is WhyBBRv3.5, which fills fast
 	// 5G/cross-border links smoothly without 1.04s sawtooth or shallow-queue drops.
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("WHYNET_CC")), "brutal") && mbps > 0 {
 		rate := mbps
@@ -815,6 +842,9 @@ func applyWhyUDPCongestion(qconn quic.Connection, mbps uint32) {
 			whybbr.DefaultPathCache.Store(cacheKey, h)
 		})
 	}
+	if onLoss != nil {
+		sender.SetLossCallback(onLoss)
+	}
 	qconn.SetCongestionControl(sender)
 }
 
@@ -831,12 +861,24 @@ func (c *hybridClient) dialUDPSecondary(ctx context.Context) error {
 }
 
 func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionIDSize]byte, isPrimary bool) error {
-	udpConn, err := c.dialer.DialContext(ctx, N.NetworkUDP, c.udpServer)
+	openUDP := func(dctx context.Context) (net.PacketConn, net.Addr, error) {
+		udpConn, err := c.dialer.DialContext(dctx, N.NetworkUDP, c.udpServer)
+		if err != nil {
+			return nil, nil, err
+		}
+		return singbufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), nil
+	}
+	numPaths := 1
+	if isPrimary {
+		numPaths = DefaultECMPProbePaths
+		if whynetLowMemory() {
+			numPaths = 2
+		}
+	}
+	basePktConn, stealthPktConn, remoteAddr, _, err := SelectBestECMPUDP(ctx, numPaths, c.token, openUDP)
 	if err != nil {
 		return err
 	}
-	basePktConn := singbufio.NewUnbindPacketConn(udpConn)
-	stealthPktConn := NewStealthPacketConn(basePktConn, c.token)
 	// Expand Android kernel UDP SO_RCVBUF/SO_SNDBUF via common.Cast unwrap so high-BDP
 	// download bursts do not overflow Android's tiny default 208KB UDP socket buffer!
 	if sb, ok := stealthPktConn.(interface {
@@ -866,12 +908,11 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 		MaxConnectionReceiveWindow:     uint64(whynetQUICConnWindow() * 4),
 		EnableDatagrams:                true,
 	}
-	qconn, err := quic.Dial(ctx, stealthPktConn, udpConn.RemoteAddr(), tlsConf, qcfg)
+	qconn, err := quic.Dial(ctx, stealthPktConn, remoteAddr, tlsConf, qcfg)
 	if err != nil {
 		_ = basePktConn.Close()
 		return err
 	}
-	applyWhyUDPCongestion(qconn, c.upMbps)
 	stream, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
@@ -893,7 +934,7 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 	if err := WriteFrame(stream, &Frame{
 		Version: Version2,
 		Type:    TypeHello,
-		Flags:   FlagPadded,
+		Flags:   FlagPadded | FlagDatagramFEC,
 		Payload: WrapPaddedPayload(EncodeHello(hello), helloPad),
 	}); err != nil {
 		_ = qconn.CloseWithError(0, "")
@@ -907,10 +948,16 @@ func (c *hybridClient) dialUDPWithSession(ctx context.Context, sessID [SessionID
 		_ = basePktConn.Close()
 		return errors.New("whynet quic auth rejected")
 	}
+	l := newLane(laneUDP, stream, qconn, basePktConn)
+	l.stealthPC = stealthPktConn
+	if ack.Flags&FlagDatagramFEC != 0 && l.fecEnc != nil {
+		l.fecEnc.SetEnabled(true)
+	}
+	applyWhyUDPCongestion(qconn, c.upMbps, l.setLossRate)
 	if isPrimary {
-		c.attachLane(newLane(laneUDP, stream, qconn, basePktConn))
+		c.attachLane(l)
 	} else {
-		c.attachSecondaryUDPLane(newLane(laneUDP, stream, qconn, basePktConn))
+		c.attachSecondaryUDPLane(l)
 	}
 	return nil
 }
@@ -1238,7 +1285,13 @@ func (c *hybridClient) sendUDP(assocID uint32, targetAddr string, payload []byte
 		ul := c.udpLane
 		c.laneMu.RUnlock()
 		if ul != nil && ul.quicConn != nil && ul.isHealthy() {
-			if err := ul.quicConn.SendDatagram(packed); err == nil {
+			var derr error
+			if ul.fecEnc != nil {
+				derr = ul.fecEnc.Send(packed)
+			} else {
+				derr = ul.quicConn.SendDatagram(packed)
+			}
+			if derr == nil {
 				return nil
 			}
 		}
@@ -1369,7 +1422,13 @@ func (c *hybridClient) datagramLoop(l *lane) {
 		if err != nil {
 			return
 		}
-		c.deliverUDP(b)
+		if l.fecDec != nil {
+			for _, decoded := range l.fecDec.Decode(b) {
+				c.deliverUDP(decoded)
+			}
+		} else {
+			c.deliverUDP(b)
+		}
 	}
 }
 

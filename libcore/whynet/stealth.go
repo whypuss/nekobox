@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -26,6 +27,13 @@ import (
 const (
 	StealthUDPHeaderSize    = 19
 	MaxStealthUDPPacketSize = 1350
+
+	StealthCtrlPrefix    byte = 0x00
+	StealthCtrlECMPReq   byte = 0x01
+	StealthCtrlECMPReply byte = 0x02
+
+	TailDupMaxPayload    = 380
+	TailDupLossThreshold = 0.03
 )
 
 func deriveTCPGateKey(token string) [32]byte {
@@ -151,10 +159,31 @@ var gsoBufPool = sync.Pool{
 // full Long-Header Initial masking + length randomization, and fast 8-byte per-packet MAC.
 type StealthPacketConn struct {
 	net.PacketConn
-	key        [32]byte
-	bootPrefix [4]byte
-	bootMask   [8]byte
-	saltSeq    atomic.Uint32
+	key          [32]byte
+	bootPrefix   [4]byte
+	bootMask     [8]byte
+	saltSeq      atomic.Uint32
+	lossRateBits atomic.Uint64
+	tailDupSent  atomic.Uint64
+}
+
+func (s *StealthPacketConn) SetLossRate(loss float64) {
+	if s == nil {
+		return
+	}
+	if loss < 0 {
+		loss = 0
+	}
+	if loss > 1 {
+		loss = 1
+	}
+	s.lossRateBits.Store(math.Float64bits(loss))
+}
+
+func SetStealthLossRate(pc net.PacketConn, loss float64) {
+	if setter, ok := pc.(interface{ SetLossRate(float64) }); ok {
+		setter.SetLossRate(loss)
+	}
 }
 
 func NewStealthPacketConn(base net.PacketConn, token string) net.PacketConn {
@@ -351,6 +380,13 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	totalLen := s.encodePacket(dst, p, true)
 	_, err := s.PacketConn.WriteTo(dst[:totalLen], addr)
+	if err == nil && len(p) <= TailDupMaxPayload && p[0] != StealthCtrlPrefix {
+		if math.Float64frombits(s.lossRateBits.Load()) >= TailDupLossThreshold {
+			totalLen2 := s.encodePacket(dst, p, true)
+			_, _ = s.PacketConn.WriteTo(dst[:totalLen2], addr)
+			s.tailDupSent.Add(1)
+		}
+	}
 	if bufPtr != nil {
 		udpBufPool.Put(bufPtr)
 	}

@@ -269,6 +269,7 @@ type bbrSender struct {
 	crCeiling        Bandwidth
 	hintCallback     func(ResumeHint)
 	lastHintSaveTime time.Time
+	lossCallback     func(float64)
 }
 
 type crPhaseState uint8
@@ -291,6 +292,17 @@ func (b *bbrSender) SetResumeHint(hint ResumeHint) {
 
 func (b *bbrSender) SetHintCallback(fn func(ResumeHint)) {
 	b.hintCallback = fn
+}
+
+func (b *bbrSender) SetLossCallback(fn func(float64)) {
+	b.lossCallback = fn
+}
+
+func (b *bbrSender) ObservedRandomLoss() float64 {
+	if b.lossCongested || b.drainFateRuns == 0 {
+		return 0
+	}
+	return b.lossDrain
 }
 
 func (b *bbrSender) SnapshotHint() (ResumeHint, bool) {
@@ -1109,6 +1121,9 @@ func (b *bbrSender) updateLossFate(sample congestionEventSample) {
 		margin = 0.015
 	}
 	b.lossCongested = b.cruiseFateRuns > 0 && b.drainFateRuns > 0 && b.lossCruise > b.lossDrain+margin
+	if b.lossCallback != nil && b.drainFateRuns > 0 {
+		b.lossCallback(b.ObservedRandomLoss())
+	}
 }
 
 func (b *bbrSender) lossCompensationFactor() float64 {
@@ -1198,6 +1213,9 @@ func (b *bbrSender) advanceCarefulResume(eventTime time.Time, sample congestionE
 			}
 			b.lossDrain = rl
 			b.drainFateRuns = 1
+			if b.lossCallback != nil {
+				b.lossCallback(b.ObservedRandomLoss())
+			}
 		}
 		b.pacingGain = 1.0
 		b.congestionWindowGain = 1.25

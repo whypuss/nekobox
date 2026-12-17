@@ -63,10 +63,11 @@ const (
 )
 
 const (
-	FlagDup      byte = 0x01
-	FlagHighPrio byte = 0x02
-	FlagEOF      byte = 0x04
-	FlagPadded   byte = 0x08
+	FlagDup         byte = 0x01
+	FlagHighPrio    byte = 0x02
+	FlagEOF         byte = 0x04
+	FlagPadded      byte = 0x08
+	FlagDatagramFEC byte = 0x10
 )
 
 const (

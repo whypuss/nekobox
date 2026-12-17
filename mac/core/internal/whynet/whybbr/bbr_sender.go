@@ -387,6 +387,7 @@ type bbrSender struct {
 	crCeiling        Bandwidth
 	hintCallback     func(ResumeHint)
 	lastHintSaveTime monotime.Time
+	lossCallback     func(float64)
 }
 
 type crPhaseState uint8
@@ -411,6 +412,20 @@ func (b *bbrSender) SetResumeHint(hint ResumeHint) {
 // SetHintCallback registers a throttled callback invoked in steady state to persist fresh path hints.
 func (b *bbrSender) SetHintCallback(fn func(ResumeHint)) {
 	b.hintCallback = fn
+}
+
+// SetLossCallback registers a callback invoked whenever WhyBBRv3.5 updates its
+// verified non-congestion channel random loss estimate (0..1).
+func (b *bbrSender) SetLossCallback(fn func(float64)) {
+	b.lossCallback = fn
+}
+
+// ObservedRandomLoss returns the current verified non-congestion random loss rate (0..1).
+func (b *bbrSender) ObservedRandomLoss() float64 {
+	if b.lossCongested || b.drainFateRuns == 0 {
+		return 0
+	}
+	return b.lossDrain
 }
 
 // SnapshotHint returns the current steady-state bandwidth/RTT/random-loss estimate if mature.
@@ -1296,6 +1311,9 @@ func (b *bbrSender) updateLossFate(sample congestionEventSample) {
 		margin = 0.015
 	}
 	b.lossCongested = b.cruiseFateRuns > 0 && b.drainFateRuns > 0 && b.lossCruise > b.lossDrain+margin
+	if b.lossCallback != nil && b.drainFateRuns > 0 {
+		b.lossCallback(b.ObservedRandomLoss())
+	}
 }
 
 // lossCompensationFactor returns 1/(1-p) when verified random non-congestion loss >= 2%,
@@ -1396,6 +1414,9 @@ func (b *bbrSender) advanceCarefulResume(eventTime monotime.Time, sample congest
 			}
 			b.lossDrain = rl
 			b.drainFateRuns = 1
+			if b.lossCallback != nil {
+				b.lossCallback(b.ObservedRandomLoss())
+			}
 		}
 		b.pacingGain = 1.0
 		b.congestionWindowGain = 1.25
