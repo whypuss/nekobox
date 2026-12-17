@@ -38,10 +38,10 @@ const (
 	derivedHighCWNDGain = 2.0
 )
 
-// WhyNet BBRv3 Smooth 16-RTT Cruise Cycle (with Fast-Climb ProbeUP on capacity expansion!).
+// WhyNet BBRv3 Smooth 10-RTT Cruise Cycle (with Fast-Climb ProbeUP on capacity expansion!).
 var pacingGain = [...]float64{
 	1.20, 0.90,
-	1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+	1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
 }
 
 const (
@@ -358,11 +358,11 @@ func newBbrSender(
 		maxCongestionWindow:          initialMaxCongestionWindow,
 		minCongestionWindow:          defaultMinimumCongestionWindow,
 		highGain:                     defaultHighGain,
-		highCwndGain:                 1.85,
+		highCwndGain:                 derivedHighCWNDGain,
 		drainGain:                    0.75,
 		pacingGain:                   1.0,
 		congestionWindowGain:         1.0,
-		congestionWindowGainConstant: 1.35,
+		congestionWindowGainConstant: 1.80,
 		numStartupRtts:               roundTripsWithoutGrowthBeforeExitingStartup,
 		detectOvershooting:           false,
 		recoveryState:                bbrRecoveryStateNotInRecovery,
@@ -981,7 +981,6 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
 	targetRate := Bandwidth(b.pacingGain * float64(b.bandwidthEstimate()))
 	if b.isAtFullBandwidth {
 		if b.mode == bbrModeProbeBw && b.pacingGain == 1.0 {
-			targetRate = Bandwidth(0.99 * float64(targetRate))
 			if comp := b.lossCompensationFactor(); comp > 1.0 {
 				targetRate = Bandwidth(comp * float64(targetRate))
 			}
@@ -1033,9 +1032,9 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
 		if comp := b.lossCompensationFactor(); comp > 1.0 {
 			targetWindow = congestion.ByteCount(comp * float64(targetWindow))
 		}
-		// Cap extra ACK aggregation at 0.15x BDP to prevent shallow 5G queue overflow!
+		// Cap extra ACK aggregation at 0.45x BDP (absorbs 5G/Android TUN ACK clumps cleanly).
 		ackH := b.sampler.MaxAckHeight()
-		if capBytes := b.getTargetCongestionWindow(0.15); ackH > capBytes {
+		if capBytes := b.getTargetCongestionWindow(0.45); ackH > capBytes {
 			ackH = capBytes
 		}
 		targetWindow += ackH

@@ -382,7 +382,7 @@ func newHybridClient(d N.Dialer, opts Options) (*hybridClient, error) {
 }
 
 func (c *hybridClient) maxUDPLanes() int {
-	if whynetLowMemory() || c.mode != ModeBond {
+	if whynetLowMemory() || c.mode == ModeTLS {
 		return 1
 	}
 	return 2
@@ -397,6 +397,9 @@ func (c *hybridClient) pickBestUDPLaneLocked() *lane {
 			return c.udpLane
 		}
 		return nil
+	}
+	if c.udpLane.isHealthy() && c.udpLane.quicConn != nil && c.udpLane.activeStreams.Load() == 0 {
+		return c.udpLane
 	}
 	start := int(c.udpRR.Add(1) % uint64(n))
 	for i := 0; i < n; i++ {
@@ -624,12 +627,14 @@ connected:
 	//   - ModeBond: 2x QUIC + 2 pre-warmed WhyTLS-Vision for dual-QoS simultaneous bonding.
 	//   - ModeHybrid: 1x clean WhyUDP primary (zero BBRv1/v2 collision!) + 1 silent pre-warmed
 	//     WhyTLS-Vision standby for instant 0ms failover if UDP is blocked or degraded.
-	if c.mode == ModeBond && c.maxUDPLanes() > 1 {
+	if (c.mode == ModeHybrid || c.mode == ModeUDP || c.mode == ModeBond) && c.maxUDPLanes() > 1 {
 		go func() {
 			dctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
 			defer cancel()
 			_ = c.dialUDPSecondary(dctx)
 		}()
+	}
+	if c.mode == ModeBond {
 		c.vision.Prewarm(c.ctx, 2)
 	} else if c.mode == ModeHybrid || c.mode == ModeTLS {
 		c.vision.Prewarm(c.ctx, 1)

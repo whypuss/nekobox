@@ -33,7 +33,8 @@ const (
 	StealthCtrlECMPReply byte = 0x02
 
 	TailDupMaxPayload    = 380
-	TailDupLossThreshold = 0.03
+	TailDupLossThreshold = 0.06
+	tailDupMinIntervalNs = int64(3 * time.Millisecond)
 )
 
 func deriveTCPGateKey(token string) [32]byte {
@@ -174,8 +175,9 @@ type StealthPacketConn struct {
 	fragSeq      atomic.Uint32
 	lossRateBits atomic.Uint64
 	maxSafeWire  atomic.Int32
-	tailDupSent  atomic.Uint64
-	fragSent     atomic.Uint64
+	tailDupSent     atomic.Uint64
+	lastTailDupNano atomic.Int64
+	fragSent        atomic.Uint64
 
 	pktFECEnabled atomic.Bool
 	clientFECMu   sync.Mutex
@@ -669,8 +671,12 @@ func (s *StealthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 	err := s.writeEncodedOrFrag(p, addr, p[0] != StealthCtrlPrefix)
 	if err == nil && len(p) <= TailDupMaxPayload && p[0] != StealthCtrlPrefix && loss >= TailDupLossThreshold {
-		_ = s.writeEncodedOrFrag(p, addr, true)
-		s.tailDupSent.Add(1)
+		nowNs := time.Now().UnixNano()
+		prevNs := s.lastTailDupNano.Load()
+		if nowNs-prevNs >= tailDupMinIntervalNs && s.lastTailDupNano.CompareAndSwap(prevNs, nowNs) {
+			_ = s.writeEncodedOrFrag(p, addr, true)
+			s.tailDupSent.Add(1)
+		}
 	}
 	if err != nil {
 		return 0, err

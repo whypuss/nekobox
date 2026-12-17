@@ -38,12 +38,12 @@ const (
 	derivedHighCWNDGain = 2.0
 )
 
-// WhyNet BBRv3 Smooth 16-RTT Cruise Cycle:
-// Replaces BBRv1's violent 8-RTT {1.25, 0.75} (1.04s -40% sawtooth) with gentle
-// +15%/-10% probing followed by 14 consecutive flat 1.0x cruise RTTs (~2.0s flat!).
+// WhyNet BBRv3 Smooth 10-RTT Cruise Cycle:
+// Gentle +20%/-10% probing followed by 8 consecutive flat 1.0x cruise RTTs (~1.4s total),
+// refreshing true 5G capacity 1.6x faster while staying flat and sawtooth-free.
 var pacingGain = [...]float64{
 	1.20, 0.90,
-	1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+	1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
 }
 
 const (
@@ -117,16 +117,16 @@ var (
 	ProfileWhyNet = Profile{
 		name:                                "whynet",
 		highGain:                            defaultHighGain,
-		highCwndGain:                        1.85,
-		congestionWindowGainConstant:        1.35,
+		highCwndGain:                        derivedHighCWNDGain,
+		congestionWindowGainConstant:        1.80,
 		numStartupRtts:                      3,
 		drainToTarget:                       false,
 		detectOvershooting:                  false,
 		bytesLostMultiplier:                 2,
 		enableOverestimateAvoidance:         true,
 		reduceExtraAckedOnBandwidthIncrease: true,
-		maxAckHeightBdpCap:                  0.15,
-		cruiseMargin:                        0.99,
+		maxAckHeightBdpCap:                  0.45,
+		cruiseMargin:                        1.00,
 		valid:                               true,
 	}
 	ProfileConservative = Profile{

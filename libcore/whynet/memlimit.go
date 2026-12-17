@@ -67,7 +67,7 @@ func whynetLowMemory() bool {
 }
 
 func whynetSockBufBytes() int {
-	def := 7 << 20
+	def := 16 << 20
 	if whynetLowMemory() {
 		def = 2 << 20
 	}
